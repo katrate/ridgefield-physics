@@ -1,0 +1,6 @@
+{
+  "name": "Ridgefield Physics",
+  "description": "Interactive 3D environment powered by Babylon.js DynamicTerrain and real-time Jolt Physics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

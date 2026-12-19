@@ -1,0 +1,1654 @@
+import {
+  Color3,
+  Color4,
+  DirectionalLight,
+  DynamicTexture,
+  Engine,
+  FreeCamera,
+  HemisphericLight,
+  ImageProcessingConfiguration,
+  Mesh,
+  MeshBuilder,
+  ParticleSystem,
+  Quaternion,
+  Scene,
+  ShaderMaterial,
+  StandardMaterial,
+  TransformNode,
+  Vector3,
+  VertexBuffer,
+  VertexData,
+} from '@babylonjs/core';
+import { DynamicTerrain } from './dynamicTerrain';
+import { FlightAudio } from './audio';
+import {
+  createCloudMaterial,
+  createFoliageMaterial,
+  createSkyMaterial,
+  createTerrainMaterial,
+  createWaterMaterial,
+} from './shaders';
+import {
+  BIOMES,
+  findRandomSpawn,
+  getBlendedAtmosphere,
+  getCellCoordsForWorld,
+  getForestCluster,
+  getLocationInCell,
+  getLocationsNear,
+  hash2,
+  sampleHeight,
+  sampleTerrain,
+  WATER_LEVEL,
+} from './biomes';
+import { JoltTerrainWorld } from './joltWorld';
+import type {
+  BiomeId,
+  CameraMode,
+  GameMode,
+  HudSnapshot,
+  LocationDef,
+  WingId,
+} from './types';
+import { WING_PROFILES } from './types';
+import {
+  type BotanicalTextures,
+  buildBoulderMesh,
+  buildFernMesh,
+  buildGliderRig,
+  buildLandmarkMesh,
+  buildTreeTemplate,
+  createBotanicalTextures,
+  type GliderRig,
+  type TreeTemplate,
+} from './worldBuilder';
+
+const WING_STORAGE_KEY = 'cloudline_wing_v1';
+
+const MAP_SUB = 84;
+const MAP_STEP = 20;
+const TERRAIN_SUB = 64;
+
+const PROP_CELL_SIZE = 180;
+const PROP_CELL_RADIUS = 2; // 5x5 cells covering 900m x 900m smoothly without frame hitches
+
+const DAY_CYCLE_SECONDS = 360;
+
+// Scenic starting times weighted toward dramatic natural lighting (Dawn, Morning, Golden Hour, Dusk)
+const SCENIC_TIMES = [0.27, 0.34, 0.67, 0.72, 0.75, 0.8];
+
+interface ThermalColumn {
+  id: string;
+  root: TransformNode;
+  x: number;
+  z: number;
+  baseY: number;
+  height: number;
+  radius: number;
+  strength: number;
+  rings: Mesh[];
+}
+
+interface StreamedCell {
+  key: string;
+  root: TransformNode;
+  thermals: ThermalColumn[];
+}
+
+interface TrailSegment {
+  points: Vector3[];
+  mesh: Mesh | null;
+}
+
+function loadSelectedWing(): WingId {
+  try {
+    const raw = localStorage.getItem(WING_STORAGE_KEY);
+    if (raw === 'swift' || raw === 'albatross' || raw === 'kestrel') {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'swift';
+}
+
+function saveSelectedWing(id: WingId): void {
+  try {
+    localStorage.setItem(WING_STORAGE_KEY, id);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp01((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
+}
+
+function getTimeOfDayLabel(tod: number): string {
+  if (tod < 0.18 || tod >= 0.9) return 'Night';
+  if (tod < 0.29) return 'Dawn';
+  if (tod < 0.42) return 'Morning';
+  if (tod < 0.64) return 'Midday';
+  if (tod < 0.79) return 'Golden Hour';
+  return 'Dusk';
+}
+
+export class CloudlineEngine {
+  private canvas: HTMLCanvasElement;
+  private onHud: (snapshot: HudSnapshot) => void;
+  private engine: Engine;
+  private scene: Scene;
+  private camera: FreeCamera;
+  private sun: DirectionalLight;
+  private hemi: HemisphericLight;
+  private water: Mesh;
+  private waterMat: ShaderMaterial;
+  private skyDome: Mesh;
+  private skyDomeMat: ShaderMaterial;
+  private cloudMat: ShaderMaterial;
+  private clouds: TransformNode;
+  private cloudClusters: TransformNode[] = [];
+  private airParticles: ParticleSystem | null = null;
+  private airParticleTexture: DynamicTexture | null = null;
+  private sunDir = new Vector3(0.46, 0.28, 0.82).normalize();
+
+  // Official Babylon.js DynamicTerrain
+  private terrain: DynamicTerrain | null = null;
+  private terrainMat: ShaderMaterial;
+  private mapData: Float32Array;
+  private mapColors: Float32Array;
+  private lastTerrainPosX = Number.POSITIVE_INFINITY;
+  private lastTerrainPosZ = Number.POSITIVE_INFINITY;
+  private terrainNormalsDirty = true;
+
+  // Botanical procedural textures & matte terrain-matched foliage shaders
+  private botanicalTex: BotanicalTextures;
+  private barkMat: ShaderMaterial;
+  private rockMat: ShaderMaterial;
+  private coniferMat: ShaderMaterial;
+  private broadleafMat: ShaderMaterial;
+  private blossomMat: ShaderMaterial;
+  private bambooMat: ShaderMaterial;
+  private fernMat: ShaderMaterial;
+  private naturalMats: ShaderMaterial[] = [];
+
+  // Jolt Physics WASM world
+  private joltWorld = new JoltTerrainWorld();
+  private audio = new FlightAudio();
+
+  // Glider state & visuals
+  private gliderRig: GliderRig;
+  private debrisMeshes: Mesh[] = [];
+  private leftTrail: TrailSegment = { points: [], mesh: null };
+  private rightTrail: TrailSegment = { points: [], mesh: null };
+  private trailMat: StandardMaterial;
+  private thermalMat: StandardMaterial;
+
+  private streamedCells = new Map<string, StreamedCell>();
+  private landmarkCells = new Map<
+    string,
+    { root: TransformNode; loc: LocationDef; prefix: string; colliders: import('./joltWorld').StaticColliderSpec[] }
+  >();
+  private treeTemplates = new Map<BiomeId, TreeTemplate>();
+  private boulderTemplates = new Map<BiomeId, Mesh>();
+  private fernTemplate: Mesh;
+
+  // Flight physics state
+  private pos = new Vector3(0, 86, 0);
+  private yaw = 0;
+  private pitch = -0.05;
+  private roll = 0;
+  private speed = 38;
+  private vyExtra = 0;
+
+  private mode: GameMode = 'title';
+  private cameraMode: CameraMode = 'chase';
+  private activeWing: WingId = 'swift';
+
+  private boost = 100;
+  private inThermal = false;
+  private skimming = false;
+  private skimAudioCooldown = 0;
+  private shakeAmount = 0;
+  private crashReason: string | null = null;
+  private hudEmitAccum = 0;
+  private worldTime = 0;
+  private timeOfDay = 0.72;
+  private disposed = false;
+
+  // Input
+  private keys = new Set<string>();
+  private pointerSteerActive = false;
+  private pointerSteerX = 0;
+  private pointerSteerY = 0;
+  private boostingTouch = false;
+  private mouseDragging = false;
+  private lastMouseX = 0;
+  private lastMouseY = 0;
+  private pointerLocked = false;
+  private skipPointerLockEvents = 0;
+  private boundMouseMove: (e: MouseEvent) => void;
+  private boundMouseDown: (e: MouseEvent) => void;
+  private boundMouseUp: () => void;
+  private boundMouseLeave: () => void;
+  private boundPointerLockChange: () => void;
+  private boundBlur: () => void;
+
+  // Smooth atmosphere tracking
+  private curSkyTop = new Color3(0.15, 0.36, 0.68);
+  private curSkyHorizon = new Color3(0.92, 0.85, 0.74);
+  private curFog = new Color3(0.72, 0.81, 0.82);
+  private curSun = new Color3(1.0, 0.88, 0.66);
+  private curAmbient = new Color3(0.46, 0.62, 0.72);
+  private curWater = new Color3(0.06, 0.35, 0.42);
+  private curNightAmount = 0;
+
+  // Event handler refs
+  private boundResize: () => void;
+  private boundKeyDown: (e: KeyboardEvent) => void;
+  private boundKeyUp: (e: KeyboardEvent) => void;
+  private boundContextLost: (e: Event) => void;
+  private boundContextRestored: () => void;
+
+  constructor(canvas: HTMLCanvasElement, onHud: (snapshot: HudSnapshot) => void) {
+    this.canvas = canvas;
+    this.onHud = onHud;
+    this.activeWing = loadSelectedWing();
+
+    // Pick a genuine random spawn location and scenic time of day on load
+    const initialSpawn = findRandomSpawn();
+    this.pos.set(initialSpawn.x, initialSpawn.y, initialSpawn.z);
+    this.yaw = initialSpawn.yaw;
+    this.timeOfDay = SCENIC_TIMES[Math.floor(Math.random() * SCENIC_TIMES.length)];
+
+    this.engine = new Engine(canvas, true, {
+      preserveDrawingBuffer: false,
+      stencil: false,
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    // Render at native 1x CSS pixel resolution (never supersample >1x!)
+    this.engine.setHardwareScalingLevel(Math.max(1, (window.devicePixelRatio || 1) > 2 ? 1.25 : 1));
+
+    this.scene = new Scene(this.engine);
+    this.scene.clearColor = new Color4(0.72, 0.81, 0.82, 1);
+    this.scene.fogMode = Scene.FOGMODE_EXP2;
+    this.scene.fogColor = this.curFog.clone();
+    this.scene.fogDensity = 0.00084;
+
+    this.camera = new FreeCamera(
+      'mainCam',
+      new Vector3(this.pos.x - Math.sin(this.yaw) * 16, this.pos.y + 6, this.pos.z - Math.cos(this.yaw) * 16),
+      this.scene,
+    );
+    this.camera.minZ = 0.6;
+    this.camera.maxZ = 3200;
+    this.camera.fov = 0.9;
+
+    this.hemi = new HemisphericLight('hemi', new Vector3(0, 1, 0), this.scene);
+    this.hemi.intensity = 0.86;
+    this.hemi.diffuse = this.curAmbient.clone();
+    this.hemi.groundColor = new Color3(0.2, 0.2, 0.18);
+
+    this.sun = new DirectionalLight('sun', this.sunDir.scale(-1), this.scene);
+    this.sun.intensity = 1.6;
+    this.sun.diffuse = this.curSun.clone();
+    this.sun.specular = new Color3(0.85, 0.78, 0.66);
+
+    this.scene.imageProcessingConfiguration.toneMappingEnabled = true;
+    this.scene.imageProcessingConfiguration.toneMappingType = ImageProcessingConfiguration.TONEMAPPING_ACES;
+    this.scene.imageProcessingConfiguration.contrast = 1.1;
+    this.scene.imageProcessingConfiguration.exposure = 1.05;
+    this.scene.imageProcessingConfiguration.vignetteEnabled = true;
+    this.scene.imageProcessingConfiguration.vignetteWeight = 1.05;
+    this.scene.imageProcessingConfiguration.vignetteStretch = 0.5;
+    this.scene.imageProcessingConfiguration.vignetteColor = new Color4(0.04, 0.06, 0.1, 0);
+
+    // ACES Filmic tone mapping + vignette run inline without extra full-screen bloom render passes
+
+    this.skyDome = MeshBuilder.CreateSphere(
+      'skyDome',
+      { diameter: 2800, segments: 28, sideOrientation: Mesh.BACKSIDE },
+      this.scene,
+    );
+    this.skyDomeMat = createSkyMaterial(this.scene);
+    this.skyDome.material = this.skyDomeMat;
+    this.skyDome.infiniteDistance = true;
+    this.skyDome.isPickable = false;
+
+    this.water = MeshBuilder.CreateGround('water', { width: 3200, height: 3200, subdivisions: 2 }, this.scene);
+    this.water.position.y = WATER_LEVEL;
+    this.waterMat = createWaterMaterial(this.scene);
+    this.water.material = this.waterMat;
+    this.water.isPickable = false;
+
+    this.terrainMat = createTerrainMaterial(this.scene);
+    this.cloudMat = createCloudMaterial(this.scene);
+
+    // Create painted botanical textures and matte terrain-matched shaders (zero plastic specular!)
+    this.botanicalTex = createBotanicalTextures(this.scene);
+    this.barkMat = createFoliageMaterial(this.scene, 'mat_bark', {
+      tex: this.botanicalTex.bark,
+      leafDetail: 0,
+      windStrength: 0,
+      translucency: 0,
+      backFaceCulling: true,
+    });
+    this.rockMat = createFoliageMaterial(this.scene, 'mat_rock', {
+      leafDetail: 0.3,
+      windStrength: 0,
+      translucency: 0,
+      backFaceCulling: true,
+    });
+    this.coniferMat = createFoliageMaterial(this.scene, 'mat_conifer', {
+      leafDetail: 1.0,
+      windStrength: 0.34,
+      translucency: 0.34,
+      backFaceCulling: false,
+    });
+    this.broadleafMat = createFoliageMaterial(this.scene, 'mat_broadleaf', {
+      leafDetail: 1.0,
+      windStrength: 0.44,
+      translucency: 0.42,
+      backFaceCulling: true,
+    });
+    this.blossomMat = createFoliageMaterial(this.scene, 'mat_blossom', {
+      leafDetail: 1.0,
+      windStrength: 0.48,
+      translucency: 0.48,
+      backFaceCulling: true,
+    });
+    this.bambooMat = createFoliageMaterial(this.scene, 'mat_bamboo', {
+      leafDetail: 0.9,
+      windStrength: 0.56,
+      translucency: 0.44,
+      backFaceCulling: false,
+    });
+    this.fernMat = createFoliageMaterial(this.scene, 'mat_fern', {
+      leafDetail: 0.75,
+      windStrength: 0.24,
+      translucency: 0.38,
+      backFaceCulling: false,
+    });
+    this.naturalMats = [
+      this.barkMat,
+      this.rockMat,
+      this.coniferMat,
+      this.broadleafMat,
+      this.blossomMat,
+      this.bambooMat,
+      this.fernMat,
+    ];
+
+    this.fernTemplate = buildFernMesh(this.scene, 'tpl_fern');
+    this.fernTemplate.material = this.fernMat;
+    this.fernTemplate.setEnabled(false);
+
+    this.trailMat = new StandardMaterial('trailMat', this.scene);
+    this.trailMat.emissiveColor = new Color3(1, 0.96, 0.88);
+    this.trailMat.diffuseColor = new Color3(1, 0.96, 0.88);
+    this.trailMat.disableLighting = true;
+    this.trailMat.backFaceCulling = false;
+    this.trailMat.alpha = 0.26;
+
+    this.thermalMat = new StandardMaterial('thermalMat', this.scene);
+    this.thermalMat.emissiveColor = new Color3(0.92, 0.97, 1.0);
+    this.thermalMat.disableLighting = true;
+    this.thermalMat.alpha = 0.12;
+
+    this.clouds = this.buildCloudDeck();
+    this.initAmbientParticles();
+
+    this.mapData = new Float32Array(MAP_SUB * MAP_SUB * 3);
+    this.mapColors = new Float32Array(MAP_SUB * MAP_SUB * 3);
+    this.initDynamicTerrain();
+
+    this.gliderRig = buildGliderRig(this.scene, this.getWingProfile());
+
+    const debrisMat = new StandardMaterial('debrisMat', this.scene);
+    debrisMat.diffuseColor = new Color3(0.68, 0.46, 0.28);
+    debrisMat.specularColor = new Color3(0.08, 0.08, 0.08);
+    for (let i = 0; i < 12; i++) {
+      const m = MeshBuilder.CreateBox(`debris_${i}`, { width: 0.9, height: 0.32, depth: 1.3 }, this.scene);
+      m.material = debrisMat;
+      m.setEnabled(false);
+      m.isPickable = false;
+      this.debrisMeshes.push(m);
+    }
+
+    this.updateStreamedWorld(this.pos.x, this.pos.z, 25);
+    this.updateLandmarks(this.pos.x, this.pos.z);
+    this.updateAtmosphere(1);
+
+    void this.joltWorld.init().then(() => {
+      if (this.disposed) return;
+      this.joltWorld.resetGlider(this.pos.x, this.pos.y, this.pos.z);
+      for (const entry of this.landmarkCells.values()) {
+        for (const c of entry.colliders) {
+          this.joltWorld.addStaticCollider(c);
+        }
+      }
+    });
+
+    this.boundResize = () => this.engine.resize();
+    this.boundKeyDown = (e: KeyboardEvent) => this.handleKeyDown(e);
+    this.boundKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
+    this.boundContextLost = (e: Event) => e.preventDefault();
+    this.boundContextRestored = () => this.engine.resize();
+
+    this.boundMouseMove = (e: MouseEvent) => this.handleMouseMove(e);
+    this.boundMouseDown = (e: MouseEvent) => {
+      if (this.mode !== 'playing' || e.button !== 0) return;
+      this.audio.unlock();
+      if (!this.pointerLocked) {
+        this.requestMouseLock();
+      }
+      this.mouseDragging = true;
+      this.lastMouseX = e.clientX;
+      this.lastMouseY = e.clientY;
+    };
+    this.boundMouseUp = () => {
+      this.mouseDragging = false;
+    };
+    this.boundMouseLeave = () => {
+      this.mouseDragging = false;
+    };
+    this.boundPointerLockChange = () => {
+      this.pointerLocked = document.pointerLockElement === this.canvas;
+      this.mouseDragging = false;
+      if (this.pointerLocked) {
+        // Ignore the initial synthetic jump event browsers fire right when pointer lock engages
+        this.skipPointerLockEvents = 2;
+      }
+      this.emitHud();
+    };
+    this.boundBlur = () => {
+      this.keys.clear();
+      this.mouseDragging = false;
+      this.boostingTouch = false;
+      this.pointerSteerActive = false;
+    };
+
+    window.addEventListener('resize', this.boundResize);
+    window.addEventListener('keydown', this.boundKeyDown);
+    window.addEventListener('keyup', this.boundKeyUp);
+    window.addEventListener('mouseup', this.boundMouseUp);
+    window.addEventListener('blur', this.boundBlur);
+    document.addEventListener('pointerlockchange', this.boundPointerLockChange);
+    canvas.addEventListener('mousemove', this.boundMouseMove);
+    canvas.addEventListener('mousedown', this.boundMouseDown);
+    canvas.addEventListener('mouseleave', this.boundMouseLeave);
+    canvas.addEventListener('webglcontextlost', this.boundContextLost);
+    canvas.addEventListener('webglcontextrestored', this.boundContextRestored);
+
+    this.scene.registerBeforeRender(() => this.tick());
+    this.engine.runRenderLoop(() => {
+      if (!this.disposed) {
+        this.scene.render();
+      }
+    });
+
+    this.emitHud();
+  }
+
+  private getWingProfile() {
+    return WING_PROFILES.find((w) => w.id === this.activeWing) ?? WING_PROFILES[0];
+  }
+
+  // Stacked wispy horizontal cloud layers using soft noise-eroded shader (cached array, zero GC churn!)
+  private buildCloudDeck(): TransformNode {
+    const group = new TransformNode('clouds', this.scene);
+    this.cloudClusters = [];
+    for (let i = 0; i < 24; i++) {
+      const cluster = new TransformNode(`cloud_${i}`, this.scene);
+      const layers = 2;
+      const size = 260 + Math.random() * 240;
+      for (let p = 0; p < layers; p++) {
+        const sheet = MeshBuilder.CreateGround(
+          `puff_${i}_${p}`,
+          {
+            width: size * (1 - p * 0.18),
+            height: size * (0.65 + Math.random() * 0.3),
+            subdivisions: 1,
+          },
+          this.scene,
+        );
+        sheet.position.set(
+          (Math.random() - 0.5) * 40,
+          p * (12 + Math.random() * 8),
+          (Math.random() - 0.5) * 40,
+        );
+        sheet.rotation.y = Math.random() * Math.PI * 2;
+        sheet.material = this.cloudMat;
+        sheet.parent = cluster;
+        sheet.isPickable = false;
+      }
+      cluster.position.set(
+        this.pos.x + (Math.random() - 0.5) * 2100,
+        225 + Math.random() * 140,
+        this.pos.z + (Math.random() - 0.5) * 2100,
+      );
+      cluster.parent = group;
+      this.cloudClusters.push(cluster);
+    }
+    return group;
+  }
+
+  private initAmbientParticles(): void {
+    const tex = new DynamicTexture('airMoteTex', { width: 64, height: 64 }, this.scene, false);
+    const ctx = tex.getContext();
+    const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+    grad.addColorStop(0, 'rgba(255,255,255,1)');
+    grad.addColorStop(0.45, 'rgba(255,250,235,0.65)');
+    grad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 64, 64);
+    tex.update();
+    this.airParticleTexture = tex;
+
+    const ps = new ParticleSystem('airMotes', 120, this.scene);
+    ps.particleTexture = tex;
+    ps.emitter = this.camera.position;
+    ps.minEmitBox = new Vector3(-55, -24, -10);
+    ps.maxEmitBox = new Vector3(55, 28, 70);
+    ps.color1 = new Color4(1, 0.96, 0.85, 0.65);
+    ps.color2 = new Color4(1, 1, 1, 0.45);
+    ps.colorDead = new Color4(1, 1, 1, 0);
+    ps.minSize = 0.2;
+    ps.maxSize = 0.58;
+    ps.minLifeTime = 1.8;
+    ps.maxLifeTime = 3.8;
+    ps.emitRate = 28;
+    ps.direction1 = new Vector3(-3, -1.5, -2);
+    ps.direction2 = new Vector3(3, 1.5, 2);
+    ps.minEmitPower = 1;
+    ps.maxEmitPower = 3.0;
+    ps.updateSpeed = 0.02;
+    ps.start();
+    this.airParticles = ps;
+  }
+
+  private fillFlatMapData(): void {
+    const half = (MAP_SUB - 1) * 0.5 * MAP_STEP;
+    for (let j = 0; j < MAP_SUB; j++) {
+      const z = -half + j * MAP_STEP;
+      for (let i = 0; i < MAP_SUB; i++) {
+        const x = -half + i * MAP_STEP;
+        const idx = (j * MAP_SUB + i) * 3;
+        this.mapData[idx] = x;
+        this.mapData[idx + 1] = 0;
+        this.mapData[idx + 2] = z;
+        this.mapColors[idx] = 0.16;
+        this.mapColors[idx + 1] = 0.26;
+        this.mapColors[idx + 2] = 0.15;
+      }
+    }
+  }
+
+  private recomputeTerrainMeshNormals(): void {
+    if (!this.terrain) return;
+    const mesh = this.terrain.mesh;
+    const positions = mesh.getVerticesData(VertexBuffer.PositionKind);
+    const indices = mesh.getIndices();
+    if (!positions || !indices) return;
+    let normals = mesh.getVerticesData(VertexBuffer.NormalKind);
+    if (!normals || normals.length !== positions.length) {
+      normals = new Float32Array(positions.length);
+    }
+    VertexData.ComputeNormals(positions, indices, normals);
+    mesh.updateVerticesData(VertexBuffer.NormalKind, normals);
+  }
+
+  private shiftDynamicTerrainIfNeeded(): void {
+    if (!this.terrain) return;
+    const p = this.terrain.mesh.position;
+    if (
+      this.terrainNormalsDirty ||
+      Math.abs(p.x - this.lastTerrainPosX) > 0.01 ||
+      Math.abs(p.z - this.lastTerrainPosZ) > 0.01
+    ) {
+      this.lastTerrainPosX = p.x;
+      this.lastTerrainPosZ = p.z;
+      this.terrainNormalsDirty = false;
+      this.recomputeTerrainMeshNormals();
+    }
+  }
+
+  private initDynamicTerrain(): void {
+    this.fillFlatMapData();
+
+    const terrain = new DynamicTerrain(
+      'endlessTerrain',
+      {
+        mapData: this.mapData,
+        mapColors: this.mapColors,
+        mapSubX: MAP_SUB,
+        mapSubZ: MAP_SUB,
+        terrainSub: TERRAIN_SUB,
+      },
+      this.scene,
+    );
+    this.terrain = terrain;
+
+    terrain.useCustomVertexFunction = true;
+    terrain.updateVertex = (vertex: { position: Vector3; color: Color4 }) => {
+      const wx = terrain.mesh.position.x + vertex.position.x;
+      const wz = terrain.mesh.position.z + vertex.position.z;
+      const s = sampleTerrain(wx, wz);
+      vertex.position.y = s.height;
+      vertex.color.set(s.r, s.g, s.b, 1.0);
+    };
+    terrain.LODLimits = [];
+    terrain.cameraLODCorrection = 0;
+    terrain.subToleranceX = 2;
+    terrain.subToleranceZ = 2;
+    terrain.refreshEveryFrame = false;
+    terrain.mesh.material = this.terrainMat;
+    terrain.mesh.isPickable = false;
+    terrain.update(true);
+    this.recomputeTerrainMeshNormals();
+    this.lastTerrainPosX = terrain.mesh.position.x;
+    this.lastTerrainPosZ = terrain.mesh.position.z;
+    this.terrainNormalsDirty = false;
+  }
+
+  private updateStreamedWorld(px: number, pz: number, maxNewPerFrame = 1): void {
+    const [ccx, ccz] = getCellCoordsForWorld(px, pz, PROP_CELL_SIZE);
+    const keep = new Set<string>();
+    let built = 0;
+
+    for (let dz = -PROP_CELL_RADIUS; dz <= PROP_CELL_RADIUS; dz++) {
+      for (let dx = -PROP_CELL_RADIUS; dx <= PROP_CELL_RADIUS; dx++) {
+        const cx = ccx + dx;
+        const cz = ccz + dz;
+        const key = `${cx}_${cz}`;
+        keep.add(key);
+        if (!this.streamedCells.has(key) && built < maxNewPerFrame) {
+          this.streamedCells.set(key, this.createPropCell(cx, cz, key));
+          built++;
+        }
+      }
+    }
+
+    for (const [key, cell] of this.streamedCells.entries()) {
+      if (!keep.has(key)) {
+        cell.root.dispose(false, true);
+        this.streamedCells.delete(key);
+      }
+    }
+  }
+
+  private getFoliageMaterialForBiome(biome: BiomeId): ShaderMaterial {
+    if (biome === 'autumn') return this.broadleafMat;
+    if (biome === 'archipelago') return this.blossomMat;
+    if (biome === 'karst') return this.bambooMat;
+    return this.coniferMat;
+  }
+
+  private getTreeTemplate(biome: BiomeId): TreeTemplate {
+    let tpl = this.treeTemplates.get(biome);
+    if (!tpl) {
+      tpl = buildTreeTemplate(this.scene, biome, `tpl_tree_${biome}`);
+      if (tpl.trunk) {
+        tpl.trunk.material = biome === 'canyons' || biome === 'caldera' ? this.rockMat : this.barkMat;
+        tpl.trunk.setEnabled(false);
+      }
+      if (tpl.foliage) {
+        tpl.foliage.material = this.getFoliageMaterialForBiome(biome);
+        tpl.foliage.setEnabled(false);
+      }
+      this.treeTemplates.set(biome, tpl);
+    }
+    return tpl;
+  }
+
+  private getBoulderTemplate(biome: BiomeId): Mesh {
+    let b = this.boulderTemplates.get(biome);
+    if (!b) {
+      b = buildBoulderMesh(this.scene, biome, `tpl_boulder_${biome}`);
+      b.material = this.rockMat;
+      b.setEnabled(false);
+      this.boulderTemplates.set(biome, b);
+    }
+    return b;
+  }
+
+  private createPropCell(cx: number, cz: number, key: string): StreamedCell {
+    const root = new TransformNode(`cell_${key}`, this.scene);
+    const thermals: ThermalColumn[] = [];
+
+    const baseX = cx * PROP_CELL_SIZE;
+    const baseZ = cz * PROP_CELL_SIZE;
+
+    // 1. Lush organic botanical forests (tuned slot count for steady 60fps gliding)
+    const treeSlots = 28;
+    for (let i = 0; i < treeSlots; i++) {
+      const rx = hash2(cx * 31 + i * 7, cz * 17 - i * 11);
+      const rz = hash2(cx * 13 - i * 19, cz * 43 + i * 5);
+      const wx = baseX + rx * PROP_CELL_SIZE;
+      const wz = baseZ + rz * PROP_CELL_SIZE;
+      const s = sampleTerrain(wx, wz);
+
+      if (s.height <= WATER_LEVEL + 1.8 || s.slope > 0.74) continue;
+
+      const cluster = getForestCluster(wx, wz);
+      const density = BIOMES[s.biome].treeDensity;
+      const keepProb = Math.min(0.98, cluster * density * 0.82);
+      if (hash2(wx * 0.13 + i, wz * 0.17 - i) > keepProb) continue;
+
+      const tpl = this.getTreeTemplate(s.biome);
+      const sizeRoll = hash2(wx, wz);
+      const sc = s.biome === 'redwood'
+        ? 0.92 + sizeRoll * 0.95
+        : 0.86 + sizeRoll * 1.15;
+      const sy = sc * (0.88 + hash2(wz, wx) * 0.42);
+      const py = s.height - 0.85 * sc;
+      const rxRot = (hash2(i * 3, cx) - 0.5) * 0.1;
+      const ryRot = hash2(i, cx + cz) * Math.PI * 2;
+      const rzRot = (hash2(cz, i * 5) - 0.5) * 0.1;
+
+      if (tpl.trunk) {
+        const ti = tpl.trunk.createInstance(`tr_${key}_${i}`);
+        ti.scaling.set(sc, sy, sc);
+        ti.position.set(wx, py, wz);
+        ti.rotation.set(rxRot, ryRot, rzRot);
+        ti.parent = root;
+        ti.isPickable = false;
+      }
+      if (tpl.foliage) {
+        const fi = tpl.foliage.createInstance(`fl_${key}_${i}`);
+        fi.scaling.set(sc, sy, sc);
+        fi.position.set(wx, py, wz);
+        fi.rotation.set(rxRot, ryRot, rzRot);
+        fi.parent = root;
+        fi.isPickable = false;
+      }
+
+      if ((s.biome === 'redwood' || s.biome === 'highlands' || s.biome === 'karst' || s.biome === 'autumn') && i % 5 === 0) {
+        const fern = this.fernTemplate.createInstance(`fern_${key}_${i}`);
+        const fsc = 0.85 + hash2(wz * 0.4, wx * 0.4) * 0.85;
+        fern.scaling.set(fsc, fsc, fsc);
+        fern.position.set(wx + (hash2(i, wx) - 0.5) * 7, s.height - 0.2, wz + (hash2(wz, i) - 0.5) * 7);
+        fern.rotation.y = hash2(i * 7, cz) * Math.PI * 2;
+        fern.parent = root;
+        fern.isPickable = false;
+      }
+    }
+
+    // 2. Craggy vertex-displaced matte boulders
+    const boulderSlots = 9;
+    for (let i = 0; i < boulderSlots; i++) {
+      const rx = hash2(cx * 59 + i * 13, cz * 29 + i * 7);
+      const rz = hash2(cx * 23 - i * 11, cz * 67 - i * 3);
+      const wx = baseX + rx * PROP_CELL_SIZE;
+      const wz = baseZ + rz * PROP_CELL_SIZE;
+      const s = sampleTerrain(wx, wz);
+      if (s.height <= WATER_LEVEL - 0.6 || s.slope > 0.95) continue;
+
+      const tpl = this.getBoulderTemplate(s.biome);
+      const inst = tpl.createInstance(`boulder_${key}_${i}`);
+      const sc = 0.55 + hash2(wx * 0.7, wz * 0.9) * 1.65;
+      inst.scaling.set(sc * (0.85 + hash2(i, wz) * 0.45), sc * (0.7 + hash2(wx, i) * 0.45), sc);
+      inst.position.set(wx, s.height - 0.65 * sc, wz);
+      inst.rotation.set(
+        (hash2(cx, i) - 0.5) * 0.25,
+        hash2(i * 11, cz) * Math.PI * 2,
+        (hash2(i, cz + cx) - 0.5) * 0.25,
+      );
+      inst.parent = root;
+      inst.isPickable = false;
+    }
+
+    // 3. Delicate airy spiraling wind thermals
+    const thermRoll = hash2(cx * 73 + 5, cz * 97 - 11);
+    if (thermRoll > 0.62) {
+      const tx = baseX + (0.25 + hash2(cx + 3, cz) * 0.5) * PROP_CELL_SIZE;
+      const tz = baseZ + (0.25 + hash2(cx, cz + 9) * 0.5) * PROP_CELL_SIZE;
+      const ty = Math.max(WATER_LEVEL, sampleHeight(tx, tz));
+      const atm = getBlendedAtmosphere(tx, tz);
+      const height = 145 + atm.thermalStrength * 30;
+      const radius = 28;
+
+      const tRoot = new TransformNode(`therm_${key}`, this.scene);
+      tRoot.position.set(tx, ty, tz);
+      tRoot.parent = root;
+
+      const tRings: Mesh[] = [];
+      for (let r = 0; r < 5; r++) {
+        const torus = MeshBuilder.CreateTorus(
+          `tr_${key}_${r}`,
+          { diameter: radius * 1.3 * (0.85 + r * 0.08), thickness: 0.2, tessellation: 24 },
+          this.scene,
+        );
+        torus.position.y = (r / 5) * height;
+        torus.material = this.thermalMat;
+        torus.parent = tRoot;
+        torus.isPickable = false;
+        tRings.push(torus);
+      }
+
+      thermals.push({
+        id: `th_${key}`,
+        root: tRoot,
+        x: tx,
+        z: tz,
+        baseY: ty,
+        height,
+        radius,
+        strength: 18 * atm.thermalStrength,
+        rings: tRings,
+      });
+    }
+
+    return { key, root, thermals };
+  }
+
+  private updateLandmarks(px: number, pz: number): void {
+    const nearby = getLocationsNear(px, pz, 2);
+    const keep = new Set<string>();
+
+    for (const loc of nearby) {
+      keep.add(loc.id);
+      if (!this.landmarkCells.has(loc.id)) {
+        const yaw = hash2(loc.x * 0.013, loc.z * 0.017) * Math.PI;
+        const built = buildLandmarkMesh(this.scene, loc, yaw);
+        this.landmarkCells.set(loc.id, {
+          root: built.root,
+          loc,
+          prefix: `loc_${loc.id}_`,
+          colliders: built.colliders,
+        });
+        if (this.joltWorld.isReady) {
+          for (const c of built.colliders) {
+            this.joltWorld.addStaticCollider(c);
+          }
+        }
+      }
+    }
+
+    for (const [id, entry] of this.landmarkCells.entries()) {
+      if (!keep.has(id)) {
+        entry.root.dispose(false, true);
+        this.joltWorld.removeStaticCollidersByPrefix(entry.prefix);
+        this.landmarkCells.delete(id);
+      }
+    }
+  }
+
+  private handleKeyDown(e: KeyboardEvent): void {
+    const code = e.code;
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
+      e.preventDefault();
+    }
+    this.keys.add(code);
+    this.audio.unlock();
+
+    if (code === 'KeyC') {
+      this.cycleCamera();
+    } else if (code === 'KeyM') {
+      this.toggleMute();
+    } else if (code === 'KeyP' || code === 'Escape') {
+      if (this.mode === 'playing') this.setPaused(true);
+      else if (this.mode === 'paused') this.setPaused(false);
+    } else if (code === 'KeyR' && !e.repeat && (this.mode === 'playing' || this.mode === 'crashed')) {
+      this.startFlight();
+    }
+  }
+
+  public startFlight(): void {
+    this.audio.unlock();
+    this.mode = 'playing';
+    this.crashReason = null;
+
+    // Drop focus from any clicked UI button so Space/Enter never re-triggers it
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+
+    // Clear all held keys and pointer states so restarts never carry stale turn/bank input
+    this.keys.clear();
+    this.pointerSteerActive = false;
+    this.pointerSteerX = 0;
+    this.pointerSteerY = 0;
+    this.boostingTouch = false;
+    this.mouseDragging = false;
+    this.skipPointerLockEvents = 2;
+
+    // Random spawn location, heading, and natural daylight phase on every flight!
+    const spawn = findRandomSpawn();
+    this.pos.set(spawn.x, spawn.y, spawn.z);
+    this.yaw = spawn.yaw;
+    this.pitch = -0.04;
+    this.roll = 0;
+    this.timeOfDay = SCENIC_TIMES[Math.floor(Math.random() * SCENIC_TIMES.length)];
+
+    const wing = this.getWingProfile();
+    this.speed = wing.cruiseSpeed + 6;
+    this.vyExtra = 0;
+
+    this.boost = 100;
+    this.inThermal = false;
+    this.skimming = false;
+    this.shakeAmount = 0;
+
+    this.clearTrails();
+    for (const m of this.debrisMeshes) m.setEnabled(false);
+
+    // Immediately orient glider & camera level behind the new spawn so frame 1 is dead-center
+    this.syncGliderMesh();
+    const fx = Math.sin(this.yaw);
+    const fz = Math.cos(this.yaw);
+    this.camera.position.set(
+      this.pos.x - fx * 13.5,
+      this.pos.y + 4.4 - this.pitch * 2.8,
+      this.pos.z - fz * 13.5,
+    );
+    this.camera.setTarget(
+      new Vector3(this.pos.x + fx * 22, this.pos.y + Math.sin(this.pitch) * 14, this.pos.z + fz * 22),
+    );
+    this.camera.rotation.z = 0;
+
+    this.terrainNormalsDirty = true;
+    this.terrain?.update(true);
+    this.shiftDynamicTerrainIfNeeded();
+    this.updateStreamedWorld(this.pos.x, this.pos.z, 25);
+    this.updateLandmarks(this.pos.x, this.pos.z);
+    this.joltWorld.rebuildTerrainPatch(this.pos.x, this.pos.z);
+    this.joltWorld.resetGlider(this.pos.x, this.pos.y, this.pos.z);
+    this.requestMouseLock();
+
+    this.emitHud();
+  }
+
+  public requestMouseLock(): void {
+    try {
+      if (document.pointerLockElement === this.canvas) return;
+      const req = this.canvas.requestPointerLock?.() as unknown as Promise<void> | undefined;
+      if (req && typeof req.catch === 'function') {
+        req.catch(() => {
+          // Fallback hover/drag steering remains active if pointer lock is blocked
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  public releaseMouseLock(): void {
+    try {
+      if (document.pointerLockElement) {
+        document.exitPointerLock?.();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  public setPaused(paused: boolean): void {
+    if (this.mode === 'title' || this.mode === 'crashed') return;
+    this.mode = paused ? 'paused' : 'playing';
+    if (paused) {
+      this.releaseMouseLock();
+    } else {
+      this.requestMouseLock();
+    }
+    this.emitHud();
+  }
+
+  public returnToTitle(): void {
+    this.mode = 'title';
+    this.releaseMouseLock();
+    this.keys.clear();
+    this.mouseDragging = false;
+    this.pointerSteerActive = false;
+    this.boostingTouch = false;
+    this.crashReason = null;
+    this.clearTrails();
+    for (const m of this.debrisMeshes) m.setEnabled(false);
+    const spawn = findRandomSpawn();
+    this.pos.set(spawn.x, spawn.y, spawn.z);
+    this.yaw = spawn.yaw;
+    this.pitch = -0.05;
+    this.roll = 0;
+    this.speed = this.getWingProfile().cruiseSpeed;
+    this.emitHud();
+  }
+
+  public selectWing(id: WingId): void {
+    this.activeWing = id;
+    saveSelectedWing(id);
+    const oldRig = this.gliderRig;
+    this.gliderRig = buildGliderRig(this.scene, this.getWingProfile());
+    this.gliderRig.root.position.copyFrom(oldRig.root.position);
+    if (oldRig.root.rotationQuaternion) {
+      this.gliderRig.root.rotationQuaternion = oldRig.root.rotationQuaternion.clone();
+    }
+    oldRig.dispose();
+    this.emitHud();
+  }
+
+  public cycleCamera(): void {
+    const order: CameraMode[] = ['chase', 'scenic', 'wing'];
+    const idx = order.indexOf(this.cameraMode);
+    this.cameraMode = order[(idx + 1) % order.length];
+    this.emitHud();
+  }
+
+  public toggleMute(): void {
+    this.audio.unlock();
+    this.audio.setMuted(!this.audio.isMuted);
+    this.emitHud();
+  }
+
+  public setTouchSteer(active: boolean, nx: number, ny: number): void {
+    this.pointerSteerActive = active;
+    this.pointerSteerX = Math.max(-1, Math.min(1, nx));
+    this.pointerSteerY = Math.max(-1, Math.min(1, ny));
+  }
+
+  public setTouchBoost(active: boolean): void {
+    this.audio.unlock();
+    this.boostingTouch = active;
+  }
+
+  private clearTrails(): void {
+    if (this.leftTrail.mesh) {
+      this.leftTrail.mesh.dispose();
+      this.leftTrail.mesh = null;
+    }
+    if (this.rightTrail.mesh) {
+      this.rightTrail.mesh.dispose();
+      this.rightTrail.mesh = null;
+    }
+    this.leftTrail.points = [];
+    this.rightTrail.points = [];
+  }
+
+  private updateTrailRibbon(trail: TrailSegment, tipPos: Vector3, active: boolean): void {
+    if (!active) return;
+    const maxPts = 22;
+    if (trail.points.length === 0) {
+      for (let i = 0; i < maxPts; i++) trail.points.push(tipPos.clone());
+    } else {
+      trail.points.push(tipPos.clone());
+      if (trail.points.length > maxPts) trail.points.shift();
+    }
+
+    const upper: Vector3[] = new Array(maxPts);
+    const lower: Vector3[] = new Array(maxPts);
+    const widthScale = this.skimming ? 1.55 : 0.85;
+    for (let i = 0; i < maxPts; i++) {
+      const w = (i / (maxPts - 1)) * widthScale;
+      const p = trail.points[i];
+      upper[i] = new Vector3(p.x, p.y + 0.13 * w, p.z);
+      lower[i] = new Vector3(p.x, p.y - 0.13 * w, p.z);
+    }
+
+    if (!trail.mesh) {
+      trail.mesh = MeshBuilder.CreateRibbon(
+        'wingTrailRibbon',
+        { pathArray: [upper, lower], sideOrientation: Mesh.DOUBLESIDE, updatable: true },
+        this.scene,
+      );
+      trail.mesh.material = this.trailMat;
+      trail.mesh.isPickable = false;
+    } else {
+      MeshBuilder.CreateRibbon('wingTrailRibbon', {
+        pathArray: [upper, lower],
+        instance: trail.mesh,
+      });
+    }
+    this.trailMat.emissiveColor = this.skimming
+      ? new Color3(1, 0.8, 0.42)
+      : this.inThermal
+        ? new Color3(0.68, 0.94, 1)
+        : new Color3(1, 0.97, 0.92);
+    this.trailMat.alpha = this.skimming ? 0.42 : 0.2;
+  }
+
+  private tick(): void {
+    const dt = Math.min(this.engine.getDeltaTime() / 1000, 0.05);
+    if (dt <= 0) return;
+
+    if (this.mode === 'paused') {
+      this.audio.updateFlight(0, 0, false, false, false);
+      return;
+    }
+
+    this.worldTime += dt;
+    this.timeOfDay = (this.timeOfDay + dt / DAY_CYCLE_SECONDS) % 1;
+    const wing = this.getWingProfile();
+
+    if (this.mode === 'title') {
+      const targetGround = Math.max(WATER_LEVEL, sampleHeight(this.pos.x, this.pos.z));
+      this.yaw += Math.sin(this.worldTime * 0.2) * 0.14 * dt;
+      this.roll = -Math.sin(this.worldTime * 0.2) * 0.26;
+      const desiredY = Math.max(targetGround + 42, 78 + Math.sin(this.worldTime * 0.4) * 14);
+      this.pitch = Math.max(-0.22, Math.min(0.24, (desiredY - this.pos.y) * 0.02));
+      this.speed = wing.cruiseSpeed * 0.88;
+
+      const fx = Math.sin(this.yaw) * Math.cos(this.pitch);
+      const fy = Math.sin(this.pitch);
+      const fz = Math.cos(this.yaw) * Math.cos(this.pitch);
+      this.pos.x += fx * this.speed * dt;
+      this.pos.y += fy * this.speed * dt;
+      this.pos.z += fz * this.speed * dt;
+
+      this.syncGliderMesh();
+      this.updateCamera(dt, false);
+      this.audio.updateFlight(0, 0, false, false, false);
+    } else if (this.mode === 'playing') {
+      this.stepActiveFlight(dt, wing);
+    } else if (this.mode === 'crashed') {
+      this.joltWorld.step(dt);
+      const pose = this.joltWorld.getGliderPose();
+      if (pose) {
+        this.pos.set(pose.x, pose.y, pose.z);
+        this.gliderRig.root.position.copyFrom(this.pos);
+        if (!this.gliderRig.root.rotationQuaternion) {
+          this.gliderRig.root.rotationQuaternion = new Quaternion();
+        }
+        this.gliderRig.root.rotationQuaternion.set(pose.qx, pose.qy, pose.qz, pose.qw);
+      }
+      const debris = this.joltWorld.getDebrisStates();
+      for (let i = 0; i < Math.min(debris.length, this.debrisMeshes.length); i++) {
+        const d = debris[i];
+        const m = this.debrisMeshes[i];
+        m.setEnabled(true);
+        m.position.set(d.x, d.y, d.z);
+        if (!m.rotationQuaternion) m.rotationQuaternion = new Quaternion();
+        m.rotationQuaternion.set(d.qx, d.qy, d.qz, d.qw);
+      }
+      this.shakeAmount = Math.max(0, this.shakeAmount - dt * 2.5);
+      this.updateCamera(dt, true);
+      this.audio.updateFlight(0, 0, false, false, false);
+    }
+
+    if (this.terrain) {
+      this.terrain.update(false);
+    }
+    this.shiftDynamicTerrainIfNeeded();
+    this.joltWorld.rebuildTerrainPatch(this.pos.x, this.pos.z);
+    this.updateStreamedWorld(this.pos.x, this.pos.z);
+    this.updateLandmarks(this.pos.x, this.pos.z);
+    this.updateAtmosphere(dt);
+    this.animateWorldProps(dt);
+
+    this.hudEmitAccum += dt;
+    if (this.hudEmitAccum >= 0.06) {
+      this.hudEmitAccum = 0;
+      this.emitHud();
+    }
+  }
+
+  private handleMouseMove(e: MouseEvent): void {
+    if (this.mode !== 'playing') return;
+
+    if (this.pointerLocked) {
+      if (this.skipPointerLockEvents > 0) {
+        this.skipPointerLockEvents -= 1;
+        return;
+      }
+      const mx = Math.max(-60, Math.min(60, e.movementX));
+      const my = Math.max(-60, Math.min(60, e.movementY));
+      this.yaw += mx * 0.0026;
+      this.pitch = Math.max(-1.05, Math.min(0.92, this.pitch - my * 0.0026));
+      return;
+    }
+
+    if (this.mouseDragging) {
+      const dx = Math.max(-60, Math.min(60, e.clientX - this.lastMouseX));
+      const dy = Math.max(-60, Math.min(60, e.clientY - this.lastMouseY));
+      this.lastMouseX = e.clientX;
+      this.lastMouseY = e.clientY;
+      this.yaw += dx * 0.0042;
+      this.pitch = Math.max(-1.05, Math.min(0.92, this.pitch - dy * 0.0042));
+    }
+  }
+
+  private stepActiveFlight(dt: number, wing: (typeof WING_PROFILES)[number]): void {
+    let moveForward = 0;
+    let moveRight = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) moveForward += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) moveForward -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) moveRight += 1;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) moveRight -= 1;
+
+    let keyPitch = 0;
+    if (this.keys.has('KeyE')) keyPitch += 1;
+    if (this.keys.has('KeyQ')) keyPitch -= 1;
+
+    const wantBoost =
+      (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.keys.has('Space') || this.boostingTouch) &&
+      this.boost > 2;
+
+    if (this.pointerSteerActive) {
+      this.yaw += this.pointerSteerX * wing.turnRate * 1.15 * dt;
+      this.pitch = Math.max(-1.05, Math.min(0.92, this.pitch - this.pointerSteerY * 1.2 * dt));
+      this.roll += (-this.pointerSteerX * 0.9 - this.roll) * Math.min(1, dt * 6.5);
+    } else {
+      if (keyPitch !== 0) {
+        this.pitch += keyPitch * 1.15 * dt;
+      }
+
+      const targetRoll = -moveRight * 0.92;
+      this.roll += (targetRoll - this.roll) * Math.min(1, dt * 6.5);
+      if (moveRight !== 0) {
+        this.yaw += moveRight * wing.turnRate * 0.95 * dt;
+      }
+    }
+    this.pitch = Math.max(-1.05, Math.min(0.92, this.pitch));
+
+    const gravityAccel = -Math.sin(this.pitch) * 26.5;
+    const drag = ((this.speed - wing.cruiseSpeed) * 0.14) / wing.glideRatio;
+    this.speed += (gravityAccel - drag) * dt;
+
+    if (moveForward > 0) {
+      this.speed += wing.boostPower * 0.68 * dt;
+    } else if (moveForward < 0) {
+      this.speed -= 34 * dt;
+    }
+
+    if (wantBoost) {
+      this.speed += wing.boostPower * dt;
+      this.boost = Math.max(0, this.boost - 26 * dt);
+      this.shakeAmount = Math.max(this.shakeAmount, 0.14);
+    } else {
+      this.boost = Math.min(100, this.boost + 3.4 * dt);
+    }
+
+    this.speed = Math.max(10, Math.min(wing.maxSpeed, this.speed));
+
+    const baseSink = 2.6 / wing.glideRatio;
+    const stallLift = Math.max(0, (this.speed - 18) / 28);
+
+    let activeThermalStrength = 0;
+    for (const cell of this.streamedCells.values()) {
+      for (const th of cell.thermals) {
+        const horiz = Math.hypot(this.pos.x - th.x, this.pos.z - th.z);
+        if (horiz < th.radius && this.pos.y >= th.baseY - 4 && this.pos.y <= th.baseY + th.height) {
+          activeThermalStrength = Math.max(activeThermalStrength, th.strength);
+        }
+      }
+    }
+    this.inThermal = activeThermalStrength > 0;
+    if (this.inThermal) {
+      this.vyExtra += (activeThermalStrength - this.vyExtra) * Math.min(1, dt * 3.5);
+      this.boost = Math.min(100, this.boost + 18 * dt);
+    } else {
+      this.vyExtra *= Math.max(0, 1 - dt * 2.4);
+    }
+
+    const fx = Math.sin(this.yaw) * Math.cos(this.pitch);
+    const fy = Math.sin(this.pitch);
+    const fz = Math.cos(this.yaw) * Math.cos(this.pitch);
+    const rx = Math.cos(this.yaw);
+    const rz = -Math.sin(this.yaw);
+
+    const strafe = moveRight * 14;
+    const forwardSpeed = moveForward < 0 ? Math.max(-8, this.speed - 24) : this.speed;
+    const vx = fx * forwardSpeed + rx * strafe;
+    const vy = fy * this.speed - baseSink * (1.2 - stallLift * 0.45) + this.vyExtra;
+    const vz = fz * forwardSpeed + rz * strafe;
+
+    this.pos.x += vx * dt;
+    this.pos.y += vy * dt;
+    this.pos.z += vz * dt;
+
+    if (this.pos.y > 320) {
+      this.pos.y = 320;
+      if (this.pitch > 0) this.pitch *= 0.85;
+    }
+
+    const col = this.joltWorld.checkFlightCollision(this.pos.x, this.pos.y, this.pos.z, 1.45);
+    const agl = Math.max(0, this.pos.y - col.groundY);
+
+    if (col.collided) {
+      this.mode = 'crashed';
+      this.releaseMouseLock();
+      this.crashReason = col.hitName;
+      this.shakeAmount = 1.1;
+      this.audio.playImpact(Math.min(1.5, this.speed / 55));
+      this.joltWorld.triggerCrash(
+        this.pos.x,
+        this.pos.y,
+        this.pos.z,
+        vx,
+        vy,
+        vz,
+        col.normalX,
+        col.normalY,
+        col.normalZ,
+      );
+      this.emitHud();
+      return;
+    }
+
+    this.skimming = agl < 11.5 && this.speed > 26;
+    if (this.skimming) {
+      this.boost = Math.min(100, this.boost + 24 * dt);
+      this.skimAudioCooldown -= dt;
+      if (this.skimAudioCooldown <= 0) {
+        this.skimAudioCooldown = 0.55;
+        this.audio.playSkim();
+      }
+    }
+
+    this.syncGliderMesh();
+    const q = this.gliderRig.root.rotationQuaternion;
+    if (q) {
+      this.joltWorld.syncGliderKinematic(this.pos.x, this.pos.y, this.pos.z, q.x, q.y, q.z, q.w);
+    }
+    this.joltWorld.step(dt);
+
+    this.gliderRig.thrusterGlow.emissiveColor = wantBoost
+      ? new Color3(1, 0.85, 0.42)
+      : Color3.FromHexString(wing.trimColor).scale(0.5);
+
+    this.updateTrailRibbon(this.leftTrail, this.gliderRig.leftTip.getAbsolutePosition(), true);
+    this.updateTrailRibbon(this.rightTrail, this.gliderRig.rightTip.getAbsolutePosition(), true);
+
+    this.shakeAmount = Math.max(0, this.shakeAmount - dt * 1.9);
+    this.updateCamera(dt, false);
+
+    const speedNorm = (this.speed - 18) / (wing.maxSpeed - 18);
+    this.audio.updateFlight(speedNorm, this.roll, this.inThermal, wantBoost, true);
+  }
+
+  private syncGliderMesh(): void {
+    this.gliderRig.root.position.copyFrom(this.pos);
+    const q = Quaternion.RotationYawPitchRoll(this.yaw, -this.pitch, this.roll);
+    this.gliderRig.root.rotationQuaternion = q;
+  }
+
+  private updateCamera(dt: number, crashed: boolean): void {
+    const fx = Math.sin(this.yaw);
+    const fz = Math.cos(this.yaw);
+    const desired = new Vector3();
+    const lookTarget = new Vector3();
+
+    if (crashed) {
+      desired.set(this.pos.x - fx * 22, this.pos.y + 12, this.pos.z - fz * 22);
+      lookTarget.copyFrom(this.pos);
+    } else if (this.cameraMode === 'wing') {
+      desired.set(this.pos.x + fx * 1.15, this.pos.y + 0.65, this.pos.z + fz * 1.15);
+      lookTarget.set(
+        this.pos.x + fx * 80,
+        this.pos.y + Math.sin(this.pitch) * 68,
+        this.pos.z + fz * 80,
+      );
+    } else if (this.cameraMode === 'scenic') {
+      desired.set(
+        this.pos.x - fx * 21,
+        this.pos.y + 8.5 - this.pitch * 4,
+        this.pos.z - fz * 21,
+      );
+      lookTarget.set(
+        this.pos.x + fx * 28,
+        this.pos.y + Math.sin(this.pitch) * 20 - 1.5,
+        this.pos.z + fz * 28,
+      );
+    } else {
+      desired.set(
+        this.pos.x - fx * 13.5,
+        this.pos.y + 4.4 - this.pitch * 2.8,
+        this.pos.z - fz * 13.5,
+      );
+      lookTarget.set(
+        this.pos.x + fx * 22,
+        this.pos.y + Math.sin(this.pitch) * 14,
+        this.pos.z + fz * 22,
+      );
+    }
+
+    const camGround = Math.max(WATER_LEVEL, sampleHeight(desired.x, desired.z));
+    if (desired.y < camGround + 2.5) {
+      desired.y = camGround + 2.5;
+    }
+
+    const lerpRate = this.cameraMode === 'wing' && !crashed ? 1 : Math.min(1, dt * (crashed ? 3.5 : 8.5));
+    Vector3.LerpToRef(this.camera.position, desired, lerpRate, this.camera.position);
+
+    if (this.shakeAmount > 0.01) {
+      this.camera.position.x += (Math.random() - 0.5) * this.shakeAmount * 1.4;
+      this.camera.position.y += (Math.random() - 0.5) * this.shakeAmount * 1.4;
+    }
+
+    this.camera.setTarget(lookTarget);
+    this.camera.rotation.z = this.cameraMode === 'wing' ? this.roll * 0.72 : this.roll * 0.14;
+
+    const targetFov = this.mode === 'title' ? 0.92 : 0.86 + Math.max(0, (this.speed - 28) / 80) * 0.28;
+    this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 4.2);
+
+    this.gliderRig.root.setEnabled(this.cameraMode !== 'wing' || crashed);
+  }
+
+  private updateAtmosphere(dt: number): void {
+    const atm = getBlendedAtmosphere(this.pos.x, this.pos.z);
+    const blend = Math.min(1, dt * 1.4);
+
+    const sunAngle = (this.timeOfDay - 0.25) * Math.PI * 2;
+    const rawElev = Math.sin(sunAngle);
+    const sunAz = 0.58 + Math.cos(sunAngle) * 0.72;
+    const lightElev = rawElev >= -0.05 ? Math.max(0.08, rawElev) : Math.max(0.24, -rawElev * 0.78);
+    this.sunDir.set(Math.sin(sunAz) * Math.cos(lightElev * 1.15), lightElev, Math.cos(sunAz) * Math.cos(lightElev * 1.15)).normalize();
+    this.sun.direction.set(-this.sunDir.x, -this.sunDir.y, -this.sunDir.z);
+
+    const skySunDir = new Vector3(Math.sin(sunAz) * 0.92, rawElev * 0.88, Math.cos(sunAz) * 0.92).normalize();
+
+    const nightTarget = 1 - smoothstep(-0.18, 0.16, rawElev);
+    const sunsetFactor = (1 - smoothstep(0.0, 0.34, Math.abs(rawElev))) * (1 - nightTarget * 0.45);
+    this.curNightAmount += (nightTarget - this.curNightAmount) * Math.min(1, dt * 2);
+
+    const lerpC = (cur: Color3, arr: [number, number, number]) => {
+      cur.r += (arr[0] - cur.r) * blend;
+      cur.g += (arr[1] - cur.g) * blend;
+      cur.b += (arr[2] - cur.b) * blend;
+    };
+
+    const mix3 = (a: [number, number, number], b: [number, number, number], t: number): [number, number, number] => [
+      a[0] + (b[0] - a[0]) * t,
+      a[1] + (b[1] - a[1]) * t,
+      a[2] + (b[2] - a[2]) * t,
+    ];
+
+    const nightTop: [number, number, number] = [0.03, 0.06, 0.14];
+    const nightHor: [number, number, number] = [0.09, 0.14, 0.26];
+    const nightFog: [number, number, number] = [0.08, 0.12, 0.22];
+    const nightLight: [number, number, number] = [0.54, 0.67, 0.92];
+    const nightAmb: [number, number, number] = [0.22, 0.3, 0.48];
+    const duskHor: [number, number, number] = [0.95, 0.56, 0.35];
+    const duskSun: [number, number, number] = [1.0, 0.64, 0.36];
+
+    const targetTop = mix3(atm.skyTop, nightTop, this.curNightAmount);
+    const targetHor = mix3(mix3(atm.skyHorizon, duskHor, sunsetFactor * 0.64), nightHor, this.curNightAmount);
+    const targetFog = mix3(mix3(atm.fogColor, duskHor, sunsetFactor * 0.35), nightFog, this.curNightAmount);
+    const targetSun = mix3(mix3(atm.sunColor, duskSun, sunsetFactor * 0.68), nightLight, this.curNightAmount);
+    const targetAmb = mix3(atm.ambientColor, nightAmb, this.curNightAmount * 0.88);
+
+    lerpC(this.curSkyTop, targetTop);
+    lerpC(this.curSkyHorizon, targetHor);
+    lerpC(this.curFog, targetFog);
+    lerpC(this.curSun, targetSun);
+    lerpC(this.curAmbient, targetAmb);
+    lerpC(this.curWater, atm.waterColor);
+
+    this.scene.fogColor.copyFrom(this.curFog);
+    this.scene.clearColor.set(this.curFog.r, this.curFog.g, this.curFog.b, 1);
+    this.scene.fogDensity += (atm.fogDensity - this.scene.fogDensity) * blend;
+
+    this.sun.diffuse.copyFrom(this.curSun);
+    this.sun.intensity = 1.62 - this.curNightAmount * 0.92;
+    this.hemi.diffuse.copyFrom(this.curAmbient);
+    this.hemi.intensity = 0.86 - this.curNightAmount * 0.34;
+
+    this.skyDomeMat.setColor3('uZenithColor', this.curSkyTop);
+    this.skyDomeMat.setColor3('uHorizonColor', this.curSkyHorizon);
+    this.skyDomeMat.setColor3('uGroundColor', this.curFog.scale(0.82));
+    this.skyDomeMat.setColor3('uSunColor', this.curSun);
+    this.skyDomeMat.setVector3('uSunDir', skySunDir);
+    this.skyDomeMat.setFloat('uNightAmount', this.curNightAmount);
+    this.skyDomeMat.setFloat('uTime', this.worldTime);
+
+    this.terrainMat.setVector3('uCamPos', this.camera.position);
+    this.terrainMat.setVector3('uSunDir', this.sunDir);
+    this.terrainMat.setColor3('uSunColor', this.curSun);
+    this.terrainMat.setColor3('uAmbientColor', this.curAmbient);
+    this.terrainMat.setColor3('uFogColor', this.curFog);
+    this.terrainMat.setColor3('uHorizonColor', this.curSkyHorizon);
+    this.terrainMat.setFloat('uFogDensity', this.scene.fogDensity);
+    this.terrainMat.setFloat('uNightAmount', this.curNightAmount);
+    this.terrainMat.setFloat('uTime', this.worldTime);
+    this.terrainMat.setFloat('uLavaGlow', atm.primary === 'caldera' ? 1.0 : 0.16);
+
+    // Keep all botanical foliage, bark, ferns, and boulders synced pixel-for-pixel with terrain lighting & valley mist!
+    for (const mat of this.naturalMats) {
+      mat.setVector3('uCamPos', this.camera.position);
+      mat.setVector3('uSunDir', this.sunDir);
+      mat.setColor3('uSunColor', this.curSun);
+      mat.setColor3('uAmbientColor', this.curAmbient);
+      mat.setColor3('uFogColor', this.curFog);
+      mat.setColor3('uHorizonColor', this.curSkyHorizon);
+      mat.setFloat('uFogDensity', this.scene.fogDensity);
+      mat.setFloat('uNightAmount', this.curNightAmount);
+      mat.setFloat('uTime', this.worldTime);
+    }
+
+    const deepWater = new Color3(this.curWater.r * 0.52, this.curWater.g * 0.62, this.curWater.b * 0.72);
+    const shallowWater = new Color3(
+      Math.min(1, this.curWater.r * 1.45),
+      Math.min(1, this.curWater.g * 1.32),
+      Math.min(1, this.curWater.b * 1.2),
+    );
+    this.waterMat.setVector3('uCamPos', this.camera.position);
+    this.waterMat.setVector3('uSunDir', this.sunDir);
+    this.waterMat.setColor3('uSunColor', this.curSun);
+    this.waterMat.setColor3('uWaterDeep', deepWater);
+    this.waterMat.setColor3('uWaterShallow', shallowWater);
+    this.waterMat.setColor3('uHorizonColor', this.curSkyHorizon);
+    this.waterMat.setColor3('uZenithColor', this.curSkyTop);
+    this.waterMat.setColor3('uFogColor', this.curFog);
+    this.waterMat.setFloat('uFogDensity', this.scene.fogDensity);
+    this.waterMat.setFloat('uTime', this.worldTime);
+
+    const shadowCol = new Color3(
+      this.curAmbient.r * 0.9,
+      this.curAmbient.g * 0.94,
+      Math.min(1, this.curAmbient.b * 1.04),
+    );
+    this.cloudMat.setVector3('uCamPos', this.camera.position);
+    this.cloudMat.setVector3('uSunDir', this.sunDir);
+    this.cloudMat.setColor3('uSunColor', this.curSun);
+    this.cloudMat.setColor3('uShadowColor', shadowCol);
+    this.cloudMat.setColor3('uFogColor', this.curFog);
+    this.cloudMat.setFloat('uFogDensity', this.scene.fogDensity);
+
+    if (this.airParticles) {
+      if (atm.primary === 'archipelago') {
+        this.airParticles.color1 = new Color4(1.0, 0.72, 0.82, 0.8);
+        this.airParticles.color2 = new Color4(1.0, 0.88, 0.93, 0.58);
+      } else if (atm.primary === 'autumn') {
+        this.airParticles.color1 = new Color4(0.92, 0.52, 0.18, 0.78);
+        this.airParticles.color2 = new Color4(0.96, 0.74, 0.3, 0.55);
+      } else if (atm.primary === 'caldera') {
+        this.airParticles.color1 = new Color4(1.0, 0.48, 0.16, 0.88);
+        this.airParticles.color2 = new Color4(1.0, 0.76, 0.28, 0.65);
+      } else if (atm.primary === 'glacier') {
+        this.airParticles.color1 = new Color4(0.92, 0.97, 1.0, 0.8);
+        this.airParticles.color2 = new Color4(0.8, 0.92, 1.0, 0.52);
+      } else if (atm.primary === 'redwood' || atm.primary === 'karst') {
+        this.airParticles.color1 = new Color4(0.88, 0.96, 0.9, 0.42);
+        this.airParticles.color2 = new Color4(1.0, 0.98, 0.9, 0.3);
+      } else {
+        this.airParticles.color1 = new Color4(1.0, 0.95, 0.78, 0.58);
+        this.airParticles.color2 = new Color4(1.0, 1.0, 1.0, 0.38);
+      }
+    }
+
+    this.water.position.x = this.pos.x;
+    this.water.position.z = this.pos.z;
+
+    for (let i = 0; i < this.cloudClusters.length; i++) {
+      const c = this.cloudClusters[i];
+      if (c.position.x - this.pos.x < -1050) c.position.x += 2100;
+      if (c.position.x - this.pos.x > 1050) c.position.x -= 2100;
+      if (c.position.z - this.pos.z < -1050) c.position.z += 2100;
+      if (c.position.z - this.pos.z > 1050) c.position.z -= 2100;
+      c.position.x += dt * 4.5;
+    }
+  }
+
+  private animateWorldProps(dt: number): void {
+    for (const cell of this.streamedCells.values()) {
+      for (const th of cell.thermals) {
+        for (let r = 0; r < th.rings.length; r++) {
+          const m = th.rings[r];
+          m.position.y += dt * 20;
+          if (m.position.y > th.height) m.position.y -= th.height;
+          m.rotation.y += dt * 1.1;
+        }
+      }
+    }
+  }
+
+  private emitHud(): void {
+    const groundY = Math.max(WATER_LEVEL, sampleHeight(this.pos.x, this.pos.z));
+    const heading = ((Math.round((this.yaw * 180) / Math.PI) % 360) + 360) % 360;
+
+    this.onHud({
+      mode: this.mode,
+      speedKmh: Math.round(this.speed * 3.6),
+      altitude: Math.round(this.pos.y),
+      agl: Math.max(0, Math.round(this.pos.y - groundY)),
+      boost: Math.round(this.boost),
+      headingDeg: heading,
+      inThermal: this.inThermal,
+      skimming: this.skimming,
+      cameraMode: this.cameraMode,
+      muted: this.audio.isMuted,
+      activeWing: this.activeWing,
+      timeOfDayLabel: getTimeOfDayLabel(this.timeOfDay),
+      crashReason: this.crashReason,
+      pointerLocked: this.pointerLocked,
+    });
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    window.removeEventListener('resize', this.boundResize);
+    window.removeEventListener('keydown', this.boundKeyDown);
+    window.removeEventListener('keyup', this.boundKeyUp);
+    window.removeEventListener('mouseup', this.boundMouseUp);
+    window.removeEventListener('blur', this.boundBlur);
+    document.removeEventListener('pointerlockchange', this.boundPointerLockChange);
+    this.canvas.removeEventListener('mousemove', this.boundMouseMove);
+    this.canvas.removeEventListener('mousedown', this.boundMouseDown);
+    this.canvas.removeEventListener('mouseleave', this.boundMouseLeave);
+    this.canvas.removeEventListener('webglcontextlost', this.boundContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.boundContextRestored);
+
+    this.clearTrails();
+    for (const tpl of this.treeTemplates.values()) {
+      tpl.trunk?.dispose();
+      tpl.foliage?.dispose();
+    }
+    for (const m of this.boulderTemplates.values()) m.dispose();
+    this.fernTemplate.dispose();
+    this.botanicalTex.dispose();
+    for (const mat of this.naturalMats) mat.dispose();
+    this.airParticles?.dispose();
+    this.airParticleTexture?.dispose();
+    this.gliderRig.dispose();
+    this.joltWorld.dispose();
+    this.audio.dispose();
+    this.scene.dispose();
+    this.engine.dispose();
+  }
+}
+
+export { getLocationInCell };
