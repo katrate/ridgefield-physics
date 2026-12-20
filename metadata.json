@@ -1,6 +1,6 @@
 {
-  "name": "Ridgefield Physics",
-  "description": "Interactive 3D environment powered by Babylon.js DynamicTerrain and real-time Jolt Physics.",
+  "name": "Cloudline",
+  "description": "Endless procedural gliding game: ride thermals and ridge lines across eight biomes with three flyable wings. React + Babylon.js terrain with Jolt physics crash debris.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }

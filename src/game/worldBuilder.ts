@@ -6,7 +6,6 @@ import {
   Scene,
   StandardMaterial,
   TransformNode,
-  Vector3,
   VertexData,
 } from '@babylonjs/core';
 import type { StaticColliderSpec } from './joltWorld';

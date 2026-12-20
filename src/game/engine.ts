@@ -201,7 +201,6 @@ export class CloudlineEngine {
   private skyDome: Mesh;
   private skyDomeMat: ShaderMaterial;
   private cloudMat: ShaderMaterial;
-  private clouds: TransformNode;
   private cloudClusters: TransformNode[] = [];
   private airParticles: ParticleSystem | null = null;
   private airParticleTexture: DynamicTexture | null = null;
@@ -461,7 +460,7 @@ export class CloudlineEngine {
     this.thermalMat.disableLighting = true;
     this.thermalMat.alpha = 0.12;
 
-    this.clouds = this.buildCloudDeck();
+    this.buildCloudDeck();
     this.initAmbientParticles();
 
     this.mapData = new Float32Array(MAP_SUB * MAP_SUB * 3);

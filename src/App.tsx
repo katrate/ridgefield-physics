@@ -9,7 +9,7 @@ import {
   VolumeX,
   Wind,
 } from 'lucide-react';
-import { CloudlineEngine } from './game/engine';
+import type { CloudlineEngine } from './game/engine';
 import { type HudSnapshot, WING_PROFILES } from './game/types';
 
 const INITIAL_HUD: HudSnapshot = {
@@ -49,6 +49,7 @@ export default function App() {
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [webglError, setWebglError] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
+  const [engineReady, setEngineReady] = useState(false);
   const lastHudRef = useRef<HudSnapshot>(INITIAL_HUD);
 
   const touchOriginRef = useRef<{ x: number; y: number } | null>(null);
@@ -57,23 +58,34 @@ export default function App() {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    try {
-      const engine = new CloudlineEngine(canvas, (snapshot) => {
-        if (!hudChanged(lastHudRef.current, snapshot)) return;
-        lastHudRef.current = snapshot;
-        setHud(snapshot);
+    let cancelled = false;
+    let engine: CloudlineEngine | null = null;
+
+    // The engine (Babylon + Jolt + all shaders) is ~11 MB of module graph, so it is
+    // loaded in the background while the title screen renders immediately.
+    import('./game/engine')
+      .then(({ CloudlineEngine: Engine }) => {
+        if (cancelled) return;
+        engine = new Engine(canvas, (snapshot) => {
+          if (!hudChanged(lastHudRef.current, snapshot)) return;
+          lastHudRef.current = snapshot;
+          setHud(snapshot);
+        });
+        engineRef.current = engine;
+        setEngineReady(true);
+      })
+      .catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error('Cloudline engine failed to load:', err);
+        setEngineError(message);
+        setWebglError(true);
       });
-      engineRef.current = engine;
-      return () => {
-        engine.dispose();
-        engineRef.current = null;
-      };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error('Cloudline engine failed to start:', err);
-      setEngineError(message);
-      setWebglError(true);
-    }
+
+    return () => {
+      cancelled = true;
+      engine?.dispose();
+      engineRef.current = null;
+    };
   }, []);
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
@@ -220,10 +232,15 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => engineRef.current?.startFlight()}
-                  className="inline-flex h-12 items-center gap-2.5 rounded-xl bg-amber-400 px-8 text-sm font-semibold text-slate-950 shadow-lg shadow-slate-950/30 transition hover:bg-amber-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200 whitespace-nowrap shrink-0"
+                  disabled={!engineReady}
+                  className={`inline-flex h-12 items-center gap-2.5 rounded-xl px-8 text-sm font-semibold shadow-lg shadow-slate-950/30 transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200 whitespace-nowrap shrink-0 ${
+                    engineReady
+                      ? 'bg-amber-400 text-slate-950 hover:bg-amber-300'
+                      : 'cursor-wait bg-amber-400/50 text-slate-950/70'
+                  }`}
                 >
                   <Play className="h-4 w-4 fill-current" />
-                  Start Flight
+                  {engineReady ? 'Start Flight' : 'Preparing world…'}
                 </button>
               </div>
             </div>
