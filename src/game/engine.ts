@@ -83,6 +83,15 @@ const TRAIL_POINT_COUNT = 22;
 // frame. The start-of-flight budget is higher for a quick first view; the fill
 // budget spreads the remainder across frames so Start Flight never freezes.
 const STREAM_START_BUDGET = 6;
+// Landmarks are only kept inside this radius. The terrain mesh extends exactly
+// ±(MAP_SUB-1)/2*MAP_STEP = 830 m from the camera, so anything built beyond it
+// would float in mid-air with no ground underneath. 760 m leaves a 70 m margin
+// for fog to hide the terrain's far edge.
+const LANDMARK_MAX_DIST = 760;
+const LANDMARK_MAX_DIST_SQ = LANDMARK_MAX_DIST * LANDMARK_MAX_DIST;
+// Extra aerial perspective on top of the per-biome fog densities, so the
+// terrain edge dissolves into haze instead of ending in a visible cliff line.
+const FOG_SCALE = 1.5;
 const STREAM_FILL_BUDGET = 4;
 const LANDMARK_START_BUDGET = 6;
 const LANDMARK_FILL_BUDGET = 5;
@@ -348,7 +357,7 @@ export class CloudlineEngine {
     this.scene.clearColor = new Color4(0.72, 0.81, 0.82, 1);
     this.scene.fogMode = Scene.FOGMODE_EXP2;
     this.scene.fogColor = this.curFog.clone();
-    this.scene.fogDensity = 0.00084;
+    this.scene.fogDensity = 0.00084 * FOG_SCALE;
 
     this.camera = new FreeCamera(
       'mainCam',
@@ -945,7 +954,12 @@ export class CloudlineEngine {
   }
 
   private updateLandmarks(px: number, pz: number, maxNew = Number.POSITIVE_INFINITY): number {
-    const nearby = getLocationsNear(px, pz, 2);
+    // Only keep landmarks that sit on the terrain mesh (see LANDMARK_MAX_DIST).
+    const nearby = getLocationsNear(px, pz, 2).filter((loc) => {
+      const dx = loc.x - px;
+      const dz = loc.z - pz;
+      return dx * dx + dz * dz <= LANDMARK_MAX_DIST_SQ;
+    });
     const keep = new Set<string>();
     let builtCount = 0;
 
@@ -1615,7 +1629,7 @@ export class CloudlineEngine {
 
     this.scene.fogColor.copyFrom(this.curFog);
     this.scene.clearColor.set(this.curFog.r, this.curFog.g, this.curFog.b, 1);
-    this.scene.fogDensity += (atm.fogDensity - this.scene.fogDensity) * blend;
+    this.scene.fogDensity += (atm.fogDensity * FOG_SCALE - this.scene.fogDensity) * blend;
 
     this.sun.diffuse.copyFrom(this.curSun);
     this.sun.intensity = 1.62 - this.curNightAmount * 0.92;
