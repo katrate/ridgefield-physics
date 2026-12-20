@@ -10,7 +10,7 @@ export type BiomeId =
 
 export type WingId = 'swift' | 'albatross' | 'kestrel';
 
-export type GameMode = 'title' | 'playing' | 'paused' | 'crashed';
+export type GameMode = 'title' | 'starting' | 'playing' | 'paused' | 'crashed';
 
 export type CameraMode = 'chase' | 'scenic' | 'wing';
 

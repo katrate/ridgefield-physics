@@ -261,7 +261,7 @@ export default function App() {
       )}
 
       {/* ==================== MINIMAL ACTIVE FLIGHT HUD ==================== */}
-      {(hud.mode === 'playing' || hud.mode === 'paused') && (
+      {(hud.mode === 'playing' || hud.mode === 'paused' || hud.mode === 'starting') && (
         <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between p-4 md:p-6">
           {/* Subtle center aim dot */}
           {hud.mode === 'playing' && (
@@ -392,6 +392,16 @@ export default function App() {
                 {hud.mode === 'paused' ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== PREPARING FLIGHT ==================== */}
+      {hud.mode === 'starting' && (
+        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
+          <div className="flex items-center gap-3 rounded-xl border border-white/15 bg-slate-950/60 px-5 py-3 text-sm font-medium text-white backdrop-blur-md">
+            <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-amber-300" />
+            Preparing flight…
           </div>
         </div>
       )}

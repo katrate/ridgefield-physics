@@ -79,6 +79,14 @@ const SCENIC_TIMES = [0.27, 0.34, 0.67, 0.72, 0.75, 0.8];
 
 const TRAIL_POINT_COUNT = 22;
 
+// World streaming budgets: how many prop cells / landmarks may be built in one
+// frame. The start-of-flight budget is higher for a quick first view; the fill
+// budget spreads the remainder across frames so Start Flight never freezes.
+const STREAM_START_BUDGET = 6;
+const STREAM_FILL_BUDGET = 4;
+const LANDMARK_START_BUDGET = 6;
+const LANDMARK_FILL_BUDGET = 5;
+
 // Shared trail tints (never mutated; copied into the material only on change).
 const TRAIL_COLOR_CRUISE = new Color3(1, 0.97, 0.92);
 const TRAIL_COLOR_SKIM = new Color3(1, 0.8, 0.42);
@@ -267,6 +275,8 @@ export class CloudlineEngine {
   private crashReason: string | null = null;
   private glContextLost = false;
   private lastDiscoveryChime = 0;
+  /** True while a fresh spawn is still streaming in its props/landmarks. */
+  private worldFillPending = false;
   private hudEmitAccum = 0;
   private worldTime = 0;
   private timeOfDay = 0.72;
@@ -732,7 +742,7 @@ export class CloudlineEngine {
     this.terrainNormalsDirty = false;
   }
 
-  private updateStreamedWorld(px: number, pz: number, maxNewPerFrame = 1): void {
+  private updateStreamedWorld(px: number, pz: number, maxNewPerFrame = 1): number {
     const [ccx, ccz] = getCellCoordsForWorld(px, pz, PROP_CELL_SIZE);
     const keep = new Set<string>();
     let built = 0;
@@ -760,6 +770,13 @@ export class CloudlineEngine {
         this.streamedCells.delete(key);
       }
     }
+
+    // How many of the desired cells are still missing (for progressive fill).
+    let missing = 0;
+    for (const key of keep) {
+      if (!this.streamedCells.has(key)) missing++;
+    }
+    return missing;
   }
 
   private getFoliageMaterialForBiome(biome: BiomeId): ShaderMaterial {
@@ -927,13 +944,16 @@ export class CloudlineEngine {
     return { key, root, thermals };
   }
 
-  private updateLandmarks(px: number, pz: number): void {
+  private updateLandmarks(px: number, pz: number, maxNew = Number.POSITIVE_INFINITY): number {
     const nearby = getLocationsNear(px, pz, 2);
     const keep = new Set<string>();
+    let builtCount = 0;
 
     for (const loc of nearby) {
       keep.add(loc.id);
       if (!this.landmarkCells.has(loc.id)) {
+        if (builtCount >= maxNew) continue;
+        builtCount++;
         const yaw = hash2(loc.x * 0.013, loc.z * 0.017) * Math.PI;
         const built = buildLandmarkMesh(this.scene, loc, yaw);
         this.landmarkCells.set(loc.id, {
@@ -961,6 +981,12 @@ export class CloudlineEngine {
         this.landmarkCells.delete(id);
       }
     }
+
+    let missing = 0;
+    for (const id of keep) {
+      if (!this.landmarkCells.has(id)) missing++;
+    }
+    return missing;
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
@@ -985,7 +1011,7 @@ export class CloudlineEngine {
 
   public startFlight(): void {
     this.audio.unlock();
-    this.mode = 'playing';
+    this.mode = 'starting';
     this.crashReason = null;
 
     // Drop focus from any clicked UI button so Space/Enter never re-triggers it
@@ -1039,11 +1065,17 @@ export class CloudlineEngine {
     this.terrainNormalsDirty = true;
     this.terrain?.update(true);
     this.shiftDynamicTerrainIfNeeded();
-    this.updateStreamedWorld(this.pos.x, this.pos.z, 25);
-    this.updateLandmarks(this.pos.x, this.pos.z);
+    // Build only a slice of the world synchronously: the rest streams in over the
+    // next few frames (see tick) while the "Preparing flight" state is visible,
+    // instead of freezing the Start Flight click for ~1 second.
+    const missingProps = this.updateStreamedWorld(this.pos.x, this.pos.z, STREAM_START_BUDGET);
+    const missingLandmarks = this.updateLandmarks(this.pos.x, this.pos.z, LANDMARK_START_BUDGET);
     this.joltWorld.rebuildTerrainPatch(this.pos.x, this.pos.z);
     this.joltWorld.resetGlider(this.pos.x, this.pos.y, this.pos.z);
     this.requestMouseLock();
+
+    this.worldFillPending = missingProps > 0 || missingLandmarks > 0;
+    this.mode = this.worldFillPending ? 'starting' : 'playing';
 
     this.emitHud();
   }
@@ -1073,7 +1105,7 @@ export class CloudlineEngine {
   }
 
   public setPaused(paused: boolean): void {
-    if (this.mode === 'title' || this.mode === 'crashed') return;
+    if (this.mode === 'title' || this.mode === 'crashed' || this.mode === 'starting') return;
     this.mode = paused ? 'paused' : 'playing';
     if (paused) {
       this.releaseMouseLock();
@@ -1085,6 +1117,7 @@ export class CloudlineEngine {
 
   public returnToTitle(): void {
     this.mode = 'title';
+    this.worldFillPending = false;
     this.releaseMouseLock();
     this.keys.clear();
     this.mouseDragging = false;
@@ -1276,8 +1309,22 @@ export class CloudlineEngine {
     // The Jolt heightfield is only queried by crash debris, and both crash paths
     // (checkFlightCollision -> triggerCrash) rebuild the patch themselves, so the
     // per-tick rebuild here was pure waste (4096 sampleHeight calls per patch).
-    this.updateStreamedWorld(this.pos.x, this.pos.z);
-    this.updateLandmarks(this.pos.x, this.pos.z);
+    const filling = this.worldFillPending;
+    const missingProps = this.updateStreamedWorld(
+      this.pos.x,
+      this.pos.z,
+      filling ? STREAM_FILL_BUDGET : 1,
+    );
+    const missingLandmarks = this.updateLandmarks(
+      this.pos.x,
+      this.pos.z,
+      filling ? LANDMARK_FILL_BUDGET : Number.POSITIVE_INFINITY,
+    );
+    if (filling && this.mode === 'starting' && missingProps === 0 && missingLandmarks === 0) {
+      this.worldFillPending = false;
+      this.mode = 'playing';
+      this.emitHud();
+    }
     this.updateAtmosphere(dt);
     this.animateWorldProps(dt);
 
