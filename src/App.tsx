@@ -27,6 +27,7 @@ const INITIAL_HUD: HudSnapshot = {
   timeOfDayLabel: 'Golden Hour',
   crashReason: null,
   pointerLocked: false,
+  contextLost: false,
 };
 
 function formatHeadingCardinal(deg: number): string {
@@ -34,19 +35,32 @@ function formatHeadingCardinal(deg: number): string {
   return dirs[Math.round(deg / 45) % 8];
 }
 
+/** Snapshots are always new objects; skip the React render when nothing changed. */
+function hudChanged(prev: HudSnapshot, next: HudSnapshot): boolean {
+  for (const key of Object.keys(next) as (keyof HudSnapshot)[]) {
+    if (prev[key] !== next[key]) return true;
+  }
+  return false;
+}
+
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<CloudlineEngine | null>(null);
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [webglError, setWebglError] = useState(false);
+  const [engineError, setEngineError] = useState<string | null>(null);
+  const lastHudRef = useRef<HudSnapshot>(INITIAL_HUD);
 
   const touchOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const touchIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     try {
       const engine = new CloudlineEngine(canvas, (snapshot) => {
+        if (!hudChanged(lastHudRef.current, snapshot)) return;
+        lastHudRef.current = snapshot;
         setHud(snapshot);
       });
       engineRef.current = engine;
@@ -54,31 +68,67 @@ export default function App() {
         engine.dispose();
         engineRef.current = null;
       };
-    } catch {
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('Cloudline engine failed to start:', err);
+      setEngineError(message);
       setWebglError(true);
     }
   }, []);
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (hud.mode !== 'playing') return;
-    const t = e.touches[0];
+    if (hud.mode !== 'playing' || touchIdRef.current !== null) return;
+    const t = e.changedTouches[0] ?? e.touches[0];
+    if (!t) return;
+    touchIdRef.current = t.identifier;
     touchOriginRef.current = { x: t.clientX, y: t.clientY };
   };
 
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (hud.mode !== 'playing' || !touchOriginRef.current || !engineRef.current) return;
-    const t = e.touches[0];
-    const dx = (t.clientX - touchOriginRef.current.x) / 72;
-    const dy = (t.clientY - touchOriginRef.current.y) / 72;
-    engineRef.current.setTouchSteer(true, dx, dy);
+    if (hud.mode !== 'playing' || touchIdRef.current === null || !touchOriginRef.current || !engineRef.current)
+      return;
+    const id = touchIdRef.current;
+    let t: React.Touch | undefined;
+    for (let i = 0; i < e.touches.length; i++) {
+      if (e.touches[i].identifier === id) {
+        t = e.touches[i];
+        break;
+      }
+    }
+    if (!t) return;
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    // Viewport-relative travel so steering feel matches screen size, plus a
+    // deadzone so a resting thumb does not drift the heading.
+    const divisor = Math.max(56, Math.min(rect.width, rect.height) * 0.22);
+    const rawDx = (t.clientX - touchOriginRef.current.x) / divisor;
+    const rawDy = (t.clientY - touchOriginRef.current.y) / divisor;
+    const magnitude = Math.hypot(rawDx, rawDy);
+    const deadzone = 0.07;
+    if (magnitude < deadzone) {
+      engineRef.current.setTouchSteer(true, 0, 0);
+      return;
+    }
+    const scale = (magnitude - deadzone) / ((1 - deadzone) * magnitude);
+    engineRef.current.setTouchSteer(true, rawDx * scale, rawDy * scale);
   };
 
-  const handleTouchEnd = () => {
-    touchOriginRef.current = null;
-    engineRef.current?.setTouchSteer(false, 0, 0);
+  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (touchIdRef.current === null) return;
+    const id = touchIdRef.current;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      if (e.changedTouches[i].identifier === id) {
+        touchOriginRef.current = null;
+        touchIdRef.current = null;
+        engineRef.current?.setTouchSteer(false, 0, 0);
+        return;
+      }
+    }
   };
 
   const selectedWing = WING_PROFILES.find((w) => w.id === hud.activeWing) ?? WING_PROFILES[0];
+  const isTouchDevice =
+    typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
 
   if (webglError) {
     return (
@@ -87,12 +137,17 @@ export default function App() {
         <p className="mt-3 max-w-md text-sm text-slate-300">
           WebGL could not initialize in this browser context. Please enable hardware acceleration or use a modern desktop browser to glide across the 3D terrain.
         </p>
+        {engineError && (
+          <p className="mt-4 max-w-md rounded-lg border border-white/10 bg-slate-950/60 px-3 py-2 font-mono-num text-xs text-amber-200/90 break-words">
+            {engineError}
+          </p>
+        )}
       </div>
     );
   }
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#182430]">
+    <div className="relative h-dvh w-screen overflow-hidden bg-[#182430]">
       <canvas
         ref={canvasRef}
         className={`block h-full w-full outline-none ${hud.mode === 'playing' && hud.pointerLocked ? 'cursor-none' : 'cursor-crosshair'}`}
@@ -174,7 +229,15 @@ export default function App() {
             </div>
 
             <div className="text-xs text-white/75 drop-shadow-[0_1px_6px_rgba(0,0,0,0.6)]">
-              Mouse pitch &amp; look <span className="mx-1.5" aria-hidden="true">·</span> WASD move <span className="mx-1.5" aria-hidden="true">·</span> Space boost <span className="mx-1.5" aria-hidden="true">·</span> C camera <span className="mx-1.5" aria-hidden="true">·</span> M audio
+              {isTouchDevice ? (
+                <>
+                  Drag to steer <span className="mx-1.5" aria-hidden="true">·</span> Hold Boost to surge <span className="mx-1.5" aria-hidden="true">·</span> Tap buttons to pause &amp; change camera
+                </>
+              ) : (
+                <>
+                  Mouse pitch &amp; look <span className="mx-1.5" aria-hidden="true">·</span> WASD move <span className="mx-1.5" aria-hidden="true">·</span> Space boost <span className="mx-1.5" aria-hidden="true">·</span> C camera <span className="mx-1.5" aria-hidden="true">·</span> M audio
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -239,6 +302,16 @@ export default function App() {
                     {hud.altitude}
                   </div>
                   <div className="mt-1 text-[11px] text-white/65">alt m</div>
+                </div>
+                <div>
+                  <div
+                    className={`font-mono-num text-2xl font-medium leading-none ${
+                      hud.agl < 15 ? 'text-amber-300' : ''
+                    }`}
+                  >
+                    {hud.agl}
+                  </div>
+                  <div className="mt-1 text-[11px] text-white/65">agl m</div>
                 </div>
               </div>
 
@@ -366,6 +439,26 @@ export default function App() {
                 Change Wing
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {/* ==================== CONTEXT LOST OVERLAY ==================== */}
+      {hud.contextLost && (
+        <div className="absolute inset-0 z-40 flex items-center justify-center bg-slate-950/85 px-6 text-center backdrop-blur-sm">
+          <div className="max-w-sm">
+            <div className="text-xs font-medium text-amber-300">Graphics pipeline paused</div>
+            <h2 className="mt-1 font-display text-2xl font-semibold text-white">Connection to the GPU was lost</h2>
+            <p className="mt-2 text-sm text-slate-300">
+              Your browser dropped the WebGL context — this happens after heavy tab switching or a GPU reset.
+              It usually recovers by itself; reload if the view stays frozen.
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="mt-5 inline-flex h-11 items-center justify-center rounded-xl bg-amber-400 px-6 text-sm font-semibold text-slate-950 transition hover:bg-amber-300"
+            >
+              Reload
+            </button>
           </div>
         </div>
       )}

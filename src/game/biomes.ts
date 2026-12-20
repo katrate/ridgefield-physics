@@ -534,10 +534,27 @@ const LOCATION_KINDS: Record<BiomeId, LocationDef['kind'][]> = {
 
 const MACRO_CELL = 520;
 
+// Pure function of (cx, cz) but expensive: each call runs the full climate field
+// twice (biome weights + height). It is called 25x per frame by getLocationsNear,
+// so results are memoized. Values are treated as immutable by all callers.
+const LOCATION_CACHE_LIMIT = 4096;
+const locationCache = new Map<string, LocationDef | null>();
+
+function locationKey(cx: number, cz: number): string {
+  return `${cx}_${cz}`;
+}
+
 export function getLocationInCell(cx: number, cz: number): LocationDef | null {
+  const key = locationKey(cx, cz);
+  const cached = locationCache.get(key);
+  if (cached !== undefined) return cached;
+
   const isStarter = cx === 0 && cz === 1;
   const h = hash2(cx * 17 + 3, cz * 29 - 7);
-  if (!isStarter && h < 0.4) return null;
+  if (!isStarter && h < 0.4) {
+    cacheLocation(key, null);
+    return null;
+  }
 
   const jx = isStarter ? 0.5 : 0.22 + hash2(cx + 11, cz - 5) * 0.56;
   const jz = isStarter ? 0.14 : 0.22 + hash2(cx - 19, cz + 13) * 0.56;
@@ -549,14 +566,21 @@ export function getLocationInCell(cx: number, cz: number): LocationDef | null {
   const kinds = LOCATION_KINDS[biome];
   const kindIdx = Math.floor(hash2(cx * 53 + 2, cz * 61 + 9) * kinds.length);
 
-  return {
-    id: `${cx}_${cz}`,
+  const loc: LocationDef = {
+    id: key,
     biome,
     x,
     y: groundY,
     z,
     kind: isStarter ? 'arch' : kinds[kindIdx],
   };
+  cacheLocation(key, loc);
+  return loc;
+}
+
+function cacheLocation(key: string, value: LocationDef | null): void {
+  if (locationCache.size >= LOCATION_CACHE_LIMIT) locationCache.clear();
+  locationCache.set(key, value);
 }
 
 export function getLocationsNear(x: number, z: number, cellRadius = 2): LocationDef[] {

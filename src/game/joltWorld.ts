@@ -23,6 +23,12 @@ export interface StaticColliderSpec {
   rotY?: number;
 }
 
+// StaticColliderSpec with the Y-rotation precomputed for per-frame collision scans.
+interface RotatedColliderSpec extends StaticColliderSpec {
+  cos: number;
+  sin: number;
+}
+
 export interface DebrisState {
   x: number;
   y: number;
@@ -68,7 +74,7 @@ export class JoltTerrainWorld {
 
   private gliderBodyId: BodyID | null = null;
   private staticColliders = new Map<string, BodyID>();
-  private staticSpecs: StaticColliderSpec[] = [];
+  private staticSpecs: RotatedColliderSpec[] = [];
 
   private debrisBodyIds: BodyID[] = [];
   private ready = false;
@@ -301,7 +307,9 @@ export class JoltTerrainWorld {
       const id = this.createOwnedBodyId(bSettings, jolt.EActivation_DontActivate);
       if (id) {
         this.staticColliders.set(spec.id, id);
-        this.staticSpecs.push(spec);
+        // Precompute the rotation used by checkFlightCollision's per-frame scan.
+        const yaw = -(spec.rotY ?? 0);
+        this.staticSpecs.push({ ...spec, cos: Math.cos(yaw), sin: Math.sin(yaw) });
       }
       jolt.destroy(pos);
       jolt.destroy(rot);
@@ -403,8 +411,8 @@ export class JoltTerrainWorld {
       const dx = x - s.x;
       const dy = y - s.y;
       const dz = z - s.z;
-      const cos = Math.cos(-(s.rotY ?? 0));
-      const sin = Math.sin(-(s.rotY ?? 0));
+      const cos = s.cos;
+      const sin = s.sin;
       const lx = dx * cos - dz * sin;
       const lz = dx * sin + dz * cos;
       if (

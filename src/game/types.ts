@@ -65,6 +65,7 @@ export interface HudSnapshot {
   timeOfDayLabel: string;
   crashReason: string | null;
   pointerLocked: boolean;
+  contextLost: boolean;
 }
 
 export const WING_PROFILES: WingProfile[] = [

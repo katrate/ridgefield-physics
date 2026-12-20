@@ -13,6 +13,9 @@
     font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     user-select: none;
     -webkit-user-select: none;
+    /* Stop pull-to-refresh / rubber-banding from interrupting a flight. */
+    overscroll-behavior: none;
+    touch-action: manipulation;
   }
 }
 

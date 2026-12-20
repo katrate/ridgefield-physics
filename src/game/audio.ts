@@ -1,4 +1,4 @@
-// Procedural Web Audio engine: wind rush, thermals, rings, discoveries, and impacts.
+// Procedural Web Audio engine: wind rush, thermal hum, landmark discoveries, and impacts.
 export class FlightAudio {
   private ctx: AudioContext | null = null;
   private windGain: GainNode | null = null;
@@ -15,7 +15,9 @@ export class FlightAudio {
   public unlock(): void {
     if (this.started) {
       if (this.ctx && this.ctx.state === 'suspended') {
-        void this.ctx.resume();
+        this.ctx.resume().catch((err: unknown) => {
+          console.warn('AudioContext.resume() rejected; sound stays suspended.', err);
+        });
       }
       return;
     }
@@ -71,8 +73,9 @@ export class FlightAudio {
       this.thermalGain = tGain;
 
       this.started = true;
-    } catch {
-      // AudioContext unavailable in restricted headless context
+    } catch (err) {
+      // AudioContext unavailable in restricted/headless contexts — play silently.
+      console.warn('Web Audio unavailable; running without sound.', err);
     }
   }
 
@@ -100,14 +103,6 @@ export class FlightAudio {
 
     this.thermalGain.gain.setTargetAtTime(inThermal ? 0.045 : 0, now, 0.16);
     this.thermalOsc.frequency.setTargetAtTime(inThermal ? 210 + clampedSpeed * 90 : 160, now, 0.2);
-  }
-
-  public playRing(combo: number): void {
-    if (this.muted || !this.ctx) return;
-    const scale = [392, 440, 493.88, 587.33, 659.25, 783.99, 880];
-    const freq = scale[Math.min(combo, scale.length - 1)];
-    this.chime(freq, 0.14, 0.42, 'triangle');
-    this.chime(freq * 1.5, 0.07, 0.35, 'sine', 0.05);
   }
 
   public playSkim(): void {

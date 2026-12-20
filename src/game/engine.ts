@@ -77,6 +77,50 @@ const DAY_CYCLE_SECONDS = 360;
 // Scenic starting times weighted toward dramatic natural lighting (Dawn, Morning, Golden Hour, Dusk)
 const SCENIC_TIMES = [0.27, 0.34, 0.67, 0.72, 0.75, 0.8];
 
+const TRAIL_POINT_COUNT = 22;
+
+// Shared trail tints (never mutated; copied into the material only on change).
+const TRAIL_COLOR_CRUISE = new Color3(1, 0.97, 0.92);
+const TRAIL_COLOR_SKIM = new Color3(1, 0.8, 0.42);
+const TRAIL_COLOR_THERMAL = new Color3(0.68, 0.94, 1);
+
+// Night/dusk palette for the atmosphere blend. Hoisted out of updateAtmosphere
+// so the per-frame blend does not allocate a dozen tuples every tick.
+const NIGHT_TOP: [number, number, number] = [0.03, 0.06, 0.14];
+const NIGHT_HORIZON: [number, number, number] = [0.09, 0.14, 0.26];
+const NIGHT_FOG: [number, number, number] = [0.08, 0.12, 0.22];
+const NIGHT_LIGHT: [number, number, number] = [0.54, 0.67, 0.92];
+const NIGHT_AMBIENT: [number, number, number] = [0.22, 0.3, 0.48];
+const DUSK_HORIZON: [number, number, number] = [0.95, 0.56, 0.35];
+const DUSK_SUN: [number, number, number] = [1.0, 0.64, 0.36];
+
+function mix3(
+  a: [number, number, number],
+  b: [number, number, number],
+  t: number,
+): [number, number, number] {
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+}
+
+function lerpToward(cur: Color3, target: [number, number, number], blend: number): void {
+  cur.r += (target[0] - cur.r) * blend;
+  cur.g += (target[1] - cur.g) * blend;
+  cur.b += (target[2] - cur.b) * blend;
+}
+
+const BOOST_GLOW_COLOR = new Color3(1, 0.85, 0.42);
+const trimGlowCache = new Map<string, Color3>();
+
+/** Parsed once per wing colour instead of on every frame. */
+function getTrimGlowColor(hex: string): Color3 {
+  let cached = trimGlowCache.get(hex);
+  if (!cached) {
+    cached = Color3.FromHexString(hex).scale(0.5);
+    trimGlowCache.set(hex, cached);
+  }
+  return cached;
+}
+
 interface ThermalColumn {
   id: string;
   root: TransformNode;
@@ -96,7 +140,13 @@ interface StreamedCell {
 }
 
 interface TrailSegment {
+  /** Fixed-length ring buffer of wingtip samples (no shift()/per-frame growth). */
   points: Vector3[];
+  /** Index of the oldest sample in `points`. */
+  head: number;
+  /** Scratch paths for ribbon building, allocated once with `points`. */
+  upper: Vector3[];
+  lower: Vector3[];
   mesh: Mesh | null;
 }
 
@@ -184,8 +234,8 @@ export class CloudlineEngine {
   // Glider state & visuals
   private gliderRig: GliderRig;
   private debrisMeshes: Mesh[] = [];
-  private leftTrail: TrailSegment = { points: [], mesh: null };
-  private rightTrail: TrailSegment = { points: [], mesh: null };
+  private leftTrail: TrailSegment = { points: [], head: 0, upper: [], lower: [], mesh: null };
+  private rightTrail: TrailSegment = { points: [], head: 0, upper: [], lower: [], mesh: null };
   private trailMat: StandardMaterial;
   private thermalMat: StandardMaterial;
 
@@ -216,6 +266,8 @@ export class CloudlineEngine {
   private skimAudioCooldown = 0;
   private shakeAmount = 0;
   private crashReason: string | null = null;
+  private glContextLost = false;
+  private lastDiscoveryChime = 0;
   private hudEmitAccum = 0;
   private worldTime = 0;
   private timeOfDay = 0.72;
@@ -247,6 +299,14 @@ export class CloudlineEngine {
   private curAmbient = new Color3(0.46, 0.62, 0.72);
   private curWater = new Color3(0.06, 0.35, 0.42);
   private curNightAmount = 0;
+
+  // Scratch objects reused by updateAtmosphere so the frame loop stays allocation-free.
+  private scratchSkySunDir = new Vector3();
+  private scratchDeepWater = new Color3();
+  private scratchShallowWater = new Color3();
+  private scratchShadowCol = new Color3();
+  private scratchGroundTint = new Color3();
+  private lastParticleBiome: string | null = null;
 
   // Event handler refs
   private boundResize: () => void;
@@ -425,21 +485,37 @@ export class CloudlineEngine {
     this.updateLandmarks(this.pos.x, this.pos.z);
     this.updateAtmosphere(1);
 
-    void this.joltWorld.init().then(() => {
-      if (this.disposed) return;
-      this.joltWorld.resetGlider(this.pos.x, this.pos.y, this.pos.z);
-      for (const entry of this.landmarkCells.values()) {
-        for (const c of entry.colliders) {
-          this.joltWorld.addStaticCollider(c);
+    void this.joltWorld
+      .init()
+      .then(() => {
+        if (this.disposed) return;
+        this.joltWorld.resetGlider(this.pos.x, this.pos.y, this.pos.z);
+        for (const entry of this.landmarkCells.values()) {
+          for (const c of entry.colliders) {
+            this.joltWorld.addStaticCollider(c);
+          }
         }
-      }
-    });
+      })
+      .catch((err: unknown) => {
+        // Flight still works (collision is analytic) — debris/bounce just won't run.
+        console.error('Jolt physics failed to initialize; crash debris disabled.', err);
+      });
 
     this.boundResize = () => this.engine.resize();
     this.boundKeyDown = (e: KeyboardEvent) => this.handleKeyDown(e);
     this.boundKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
-    this.boundContextLost = (e: Event) => e.preventDefault();
-    this.boundContextRestored = () => this.engine.resize();
+    this.boundContextLost = (e: Event) => {
+      // preventDefault() is required or the browser never restores the context.
+      e.preventDefault();
+      this.glContextLost = true;
+      console.warn('WebGL context lost — waiting for the browser to restore it.');
+      this.emitHud();
+    };
+    this.boundContextRestored = () => {
+      this.glContextLost = false;
+      this.engine.resize();
+      this.emitHud();
+    };
 
     this.boundMouseMove = (e: MouseEvent) => this.handleMouseMove(e);
     this.boundMouseDown = (e: MouseEvent) => {
@@ -677,7 +753,11 @@ export class CloudlineEngine {
 
     for (const [key, cell] of this.streamedCells.entries()) {
       if (!keep.has(key)) {
-        cell.root.dispose(false, true);
+        // Prop instances share engine-lifetime materials (bark/rock/foliage/thermal).
+        // Disposing with disposeMaterialAndTextures=true would destroy those shared
+        // materials and the bark DynamicTexture for the whole world, so only the
+        // instance nodes are disposed here.
+        cell.root.dispose(false, false);
         this.streamedCells.delete(key);
       }
     }
@@ -863,6 +943,10 @@ export class CloudlineEngine {
           prefix: `loc_${loc.id}_`,
           colliders: built.colliders,
         });
+        if (this.mode === 'playing' && performance.now() - this.lastDiscoveryChime > 3500) {
+          this.lastDiscoveryChime = performance.now();
+          this.audio.playDiscovery();
+        }
         if (this.joltWorld.isReady) {
           for (const c of built.colliders) {
             this.joltWorld.addStaticCollider(c);
@@ -1067,48 +1151,65 @@ export class CloudlineEngine {
     }
     this.leftTrail.points = [];
     this.rightTrail.points = [];
+    this.leftTrail.upper = [];
+    this.leftTrail.lower = [];
+    this.rightTrail.upper = [];
+    this.rightTrail.lower = [];
+    this.leftTrail.head = 0;
+    this.rightTrail.head = 0;
   }
 
   private updateTrailRibbon(trail: TrailSegment, tipPos: Vector3, active: boolean): void {
     if (!active) return;
-    const maxPts = 22;
+    const maxPts = TRAIL_POINT_COUNT;
     if (trail.points.length === 0) {
-      for (let i = 0; i < maxPts; i++) trail.points.push(tipPos.clone());
+      for (let i = 0; i < maxPts; i++) {
+        trail.points.push(tipPos.clone());
+        trail.upper.push(new Vector3());
+        trail.lower.push(new Vector3());
+      }
+      trail.head = 0;
     } else {
-      trail.points.push(tipPos.clone());
-      if (trail.points.length > maxPts) trail.points.shift();
+      // Ring buffer: overwrite the oldest sample in place instead of clone+shift.
+      trail.points[trail.head].copyFrom(tipPos);
+      trail.head = (trail.head + 1) % maxPts;
     }
 
-    const upper: Vector3[] = new Array(maxPts);
-    const lower: Vector3[] = new Array(maxPts);
     const widthScale = this.skimming ? 1.55 : 0.85;
     for (let i = 0; i < maxPts; i++) {
+      const p = trail.points[(trail.head + i) % maxPts];
       const w = (i / (maxPts - 1)) * widthScale;
-      const p = trail.points[i];
-      upper[i] = new Vector3(p.x, p.y + 0.13 * w, p.z);
-      lower[i] = new Vector3(p.x, p.y - 0.13 * w, p.z);
+      trail.upper[i].set(p.x, p.y + 0.13 * w, p.z);
+      trail.lower[i].set(p.x, p.y - 0.13 * w, p.z);
     }
 
     if (!trail.mesh) {
       trail.mesh = MeshBuilder.CreateRibbon(
         'wingTrailRibbon',
-        { pathArray: [upper, lower], sideOrientation: Mesh.DOUBLESIDE, updatable: true },
+        { pathArray: [trail.upper, trail.lower], sideOrientation: Mesh.DOUBLESIDE, updatable: true },
         this.scene,
       );
       trail.mesh.material = this.trailMat;
       trail.mesh.isPickable = false;
     } else {
       MeshBuilder.CreateRibbon('wingTrailRibbon', {
-        pathArray: [upper, lower],
+        pathArray: [trail.upper, trail.lower],
         instance: trail.mesh,
       });
     }
-    this.trailMat.emissiveColor = this.skimming
-      ? new Color3(1, 0.8, 0.42)
+
+    // Only touch the material when the state actually changes (was: 3 allocations/frame).
+    const target = this.skimming
+      ? TRAIL_COLOR_SKIM
       : this.inThermal
-        ? new Color3(0.68, 0.94, 1)
-        : new Color3(1, 0.97, 0.92);
-    this.trailMat.alpha = this.skimming ? 0.42 : 0.2;
+        ? TRAIL_COLOR_THERMAL
+        : TRAIL_COLOR_CRUISE;
+    const emissive = this.trailMat.emissiveColor;
+    if (emissive.r !== target.r || emissive.g !== target.g || emissive.b !== target.b) {
+      emissive.copyFrom(target);
+    }
+    const targetAlpha = this.skimming ? 0.42 : 0.2;
+    if (this.trailMat.alpha !== targetAlpha) this.trailMat.alpha = targetAlpha;
   }
 
   private tick(): void {
@@ -1173,7 +1274,9 @@ export class CloudlineEngine {
       this.terrain.update(false);
     }
     this.shiftDynamicTerrainIfNeeded();
-    this.joltWorld.rebuildTerrainPatch(this.pos.x, this.pos.z);
+    // The Jolt heightfield is only queried by crash debris, and both crash paths
+    // (checkFlightCollision -> triggerCrash) rebuild the patch themselves, so the
+    // per-tick rebuild here was pure waste (4096 sampleHeight calls per patch).
     this.updateStreamedWorld(this.pos.x, this.pos.z);
     this.updateLandmarks(this.pos.x, this.pos.z);
     this.updateAtmosphere(dt);
@@ -1346,9 +1449,11 @@ export class CloudlineEngine {
     }
     this.joltWorld.step(dt);
 
-    this.gliderRig.thrusterGlow.emissiveColor = wantBoost
-      ? new Color3(1, 0.85, 0.42)
-      : Color3.FromHexString(wing.trimColor).scale(0.5);
+    const glowTarget = wantBoost ? BOOST_GLOW_COLOR : getTrimGlowColor(wing.trimColor);
+    const glow = this.gliderRig.thrusterGlow.emissiveColor;
+    if (glow.r !== glowTarget.r || glow.g !== glowTarget.g || glow.b !== glowTarget.b) {
+      glow.copyFrom(glowTarget);
+    }
 
     this.updateTrailRibbon(this.leftTrail, this.gliderRig.leftTip.getAbsolutePosition(), true);
     this.updateTrailRibbon(this.rightTrail, this.gliderRig.rightTip.getAbsolutePosition(), true);
@@ -1439,37 +1544,21 @@ export class CloudlineEngine {
     this.sunDir.set(Math.sin(sunAz) * Math.cos(lightElev * 1.15), lightElev, Math.cos(sunAz) * Math.cos(lightElev * 1.15)).normalize();
     this.sun.direction.set(-this.sunDir.x, -this.sunDir.y, -this.sunDir.z);
 
-    const skySunDir = new Vector3(Math.sin(sunAz) * 0.92, rawElev * 0.88, Math.cos(sunAz) * 0.92).normalize();
+    const skySunDir = this.scratchSkySunDir
+      .set(Math.sin(sunAz) * 0.92, rawElev * 0.88, Math.cos(sunAz) * 0.92)
+      .normalize();
 
     const nightTarget = 1 - smoothstep(-0.18, 0.16, rawElev);
     const sunsetFactor = (1 - smoothstep(0.0, 0.34, Math.abs(rawElev))) * (1 - nightTarget * 0.45);
     this.curNightAmount += (nightTarget - this.curNightAmount) * Math.min(1, dt * 2);
 
-    const lerpC = (cur: Color3, arr: [number, number, number]) => {
-      cur.r += (arr[0] - cur.r) * blend;
-      cur.g += (arr[1] - cur.g) * blend;
-      cur.b += (arr[2] - cur.b) * blend;
-    };
+    const lerpC = (cur: Color3, arr: [number, number, number]) => lerpToward(cur, arr, blend);
 
-    const mix3 = (a: [number, number, number], b: [number, number, number], t: number): [number, number, number] => [
-      a[0] + (b[0] - a[0]) * t,
-      a[1] + (b[1] - a[1]) * t,
-      a[2] + (b[2] - a[2]) * t,
-    ];
-
-    const nightTop: [number, number, number] = [0.03, 0.06, 0.14];
-    const nightHor: [number, number, number] = [0.09, 0.14, 0.26];
-    const nightFog: [number, number, number] = [0.08, 0.12, 0.22];
-    const nightLight: [number, number, number] = [0.54, 0.67, 0.92];
-    const nightAmb: [number, number, number] = [0.22, 0.3, 0.48];
-    const duskHor: [number, number, number] = [0.95, 0.56, 0.35];
-    const duskSun: [number, number, number] = [1.0, 0.64, 0.36];
-
-    const targetTop = mix3(atm.skyTop, nightTop, this.curNightAmount);
-    const targetHor = mix3(mix3(atm.skyHorizon, duskHor, sunsetFactor * 0.64), nightHor, this.curNightAmount);
-    const targetFog = mix3(mix3(atm.fogColor, duskHor, sunsetFactor * 0.35), nightFog, this.curNightAmount);
-    const targetSun = mix3(mix3(atm.sunColor, duskSun, sunsetFactor * 0.68), nightLight, this.curNightAmount);
-    const targetAmb = mix3(atm.ambientColor, nightAmb, this.curNightAmount * 0.88);
+    const targetTop = mix3(atm.skyTop, NIGHT_TOP, this.curNightAmount);
+    const targetHor = mix3(mix3(atm.skyHorizon, DUSK_HORIZON, sunsetFactor * 0.64), NIGHT_HORIZON, this.curNightAmount);
+    const targetFog = mix3(mix3(atm.fogColor, DUSK_HORIZON, sunsetFactor * 0.35), NIGHT_FOG, this.curNightAmount);
+    const targetSun = mix3(mix3(atm.sunColor, DUSK_SUN, sunsetFactor * 0.68), NIGHT_LIGHT, this.curNightAmount);
+    const targetAmb = mix3(atm.ambientColor, NIGHT_AMBIENT, this.curNightAmount * 0.88);
 
     lerpC(this.curSkyTop, targetTop);
     lerpC(this.curSkyHorizon, targetHor);
@@ -1489,7 +1578,8 @@ export class CloudlineEngine {
 
     this.skyDomeMat.setColor3('uZenithColor', this.curSkyTop);
     this.skyDomeMat.setColor3('uHorizonColor', this.curSkyHorizon);
-    this.skyDomeMat.setColor3('uGroundColor', this.curFog.scale(0.82));
+    this.scratchGroundTint.set(this.curFog.r * 0.82, this.curFog.g * 0.82, this.curFog.b * 0.82);
+    this.skyDomeMat.setColor3('uGroundColor', this.scratchGroundTint);
     this.skyDomeMat.setColor3('uSunColor', this.curSun);
     this.skyDomeMat.setVector3('uSunDir', skySunDir);
     this.skyDomeMat.setFloat('uNightAmount', this.curNightAmount);
@@ -1519,8 +1609,8 @@ export class CloudlineEngine {
       mat.setFloat('uTime', this.worldTime);
     }
 
-    const deepWater = new Color3(this.curWater.r * 0.52, this.curWater.g * 0.62, this.curWater.b * 0.72);
-    const shallowWater = new Color3(
+    this.scratchDeepWater.set(this.curWater.r * 0.52, this.curWater.g * 0.62, this.curWater.b * 0.72);
+    this.scratchShallowWater.set(
       Math.min(1, this.curWater.r * 1.45),
       Math.min(1, this.curWater.g * 1.32),
       Math.min(1, this.curWater.b * 1.2),
@@ -1528,15 +1618,15 @@ export class CloudlineEngine {
     this.waterMat.setVector3('uCamPos', this.camera.position);
     this.waterMat.setVector3('uSunDir', this.sunDir);
     this.waterMat.setColor3('uSunColor', this.curSun);
-    this.waterMat.setColor3('uWaterDeep', deepWater);
-    this.waterMat.setColor3('uWaterShallow', shallowWater);
+    this.waterMat.setColor3('uWaterDeep', this.scratchDeepWater);
+    this.waterMat.setColor3('uWaterShallow', this.scratchShallowWater);
     this.waterMat.setColor3('uHorizonColor', this.curSkyHorizon);
     this.waterMat.setColor3('uZenithColor', this.curSkyTop);
     this.waterMat.setColor3('uFogColor', this.curFog);
     this.waterMat.setFloat('uFogDensity', this.scene.fogDensity);
     this.waterMat.setFloat('uTime', this.worldTime);
 
-    const shadowCol = new Color3(
+    this.scratchShadowCol.set(
       this.curAmbient.r * 0.9,
       this.curAmbient.g * 0.94,
       Math.min(1, this.curAmbient.b * 1.04),
@@ -1544,11 +1634,13 @@ export class CloudlineEngine {
     this.cloudMat.setVector3('uCamPos', this.camera.position);
     this.cloudMat.setVector3('uSunDir', this.sunDir);
     this.cloudMat.setColor3('uSunColor', this.curSun);
-    this.cloudMat.setColor3('uShadowColor', shadowCol);
+    this.cloudMat.setColor3('uShadowColor', this.scratchShadowCol);
     this.cloudMat.setColor3('uFogColor', this.curFog);
     this.cloudMat.setFloat('uFogDensity', this.scene.fogDensity);
 
-    if (this.airParticles) {
+    if (this.airParticles && this.lastParticleBiome !== atm.primary) {
+      // Particle tint only changes when the biome does — do not rebuild Color4s every frame.
+      this.lastParticleBiome = atm.primary;
       if (atm.primary === 'archipelago') {
         this.airParticles.color1 = new Color4(1.0, 0.72, 0.82, 0.8);
         this.airParticles.color2 = new Color4(1.0, 0.88, 0.93, 0.58);
@@ -1615,6 +1707,7 @@ export class CloudlineEngine {
       timeOfDayLabel: getTimeOfDayLabel(this.timeOfDay),
       crashReason: this.crashReason,
       pointerLocked: this.pointerLocked,
+      contextLost: this.glContextLost,
     });
   }
 
