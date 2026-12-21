@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { CloudlineEngine } from './game/engine';
 import { type HudSnapshot, WING_PROFILES } from './game/types';
+import { ControlsPanel } from './components/ControlsPanel';
 
 const INITIAL_HUD: HudSnapshot = {
   mode: 'title',
@@ -217,7 +218,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex flex-col items-start justify-between gap-6 md:flex-row md:items-end">
+          <div className="flex flex-col items-start justify-between gap-6 md:flex-row md:flex-wrap md:items-end">
             <div className="pointer-events-auto flex flex-col gap-3.5">
               <div className="flex flex-wrap items-center gap-1 rounded-xl border border-white/15 bg-slate-950/50 p-1 backdrop-blur-md">
                 {WING_PROFILES.map((wing) => {
@@ -260,17 +261,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="text-xs text-white/75 drop-shadow-[0_1px_6px_rgba(0,0,0,0.6)]">
-              {isTouchDevice ? (
-                <>
-                  Drag to steer <span className="mx-1.5" aria-hidden="true">·</span> Hold Boost to surge <span className="mx-1.5" aria-hidden="true">·</span> Tap buttons to pause &amp; change camera
-                </>
-              ) : (
-                <>
-                  Mouse stick steers <span className="mx-1.5" aria-hidden="true">·</span> W/S pitch · A/D rudder <span className="mx-1.5" aria-hidden="true">·</span> Space tuck · Shift airbrake · B boost <span className="mx-1.5" aria-hidden="true">·</span> RMB freelook · C recenter · V camera · M audio
-                </>
-              )}
-            </div>
+            <ControlsPanel touch={isTouchDevice} />
           </div>
         </div>
       )}
