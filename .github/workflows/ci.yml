@@ -22,5 +22,8 @@ jobs:
       - name: Type check (strict)
         run: npm run lint
 
+      - name: Unit tests (flight model)
+        run: npm test
+
       - name: Build
         run: npm run build

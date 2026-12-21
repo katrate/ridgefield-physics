@@ -28,15 +28,55 @@ downloaded art assets.
 
 ### Controls (desktop)
 
+Steering uses a **virtual joystick**: moving the mouse deflects a stick that *stays
+where you leave it* (bank the wing, let go, keep turning) — the center reticle dot
+shows the stick position. Push the mouse back toward center to level out.
+
 | Input | Action |
 | --- | --- |
-| Mouse | Pitch & look (click the canvas to capture the pointer) |
-| `W` `A` `S` `D` | Forward / strafe |
-| `Space` | Boost |
-| `C` | Cycle camera (chase · scenic · wing) |
+| Mouse X/Y | Virtual stick — bank / pitch (click the canvas to capture the pointer) |
+| `W` / `S` | Pitch override — dive / pull up |
+| `A` / `D` | Rudder micro-adjust (yaws without banking) |
+| `Space` (hold) | Dive tuck — less drag, higher top speed |
+| `Shift` (hold) | Airbrake / flare — more drag, better low-speed lift for landings |
+| `B` (hold) | Boost thrust (energy meter) |
+| `RMB` / `Left Alt` (hold) | Freelook orbit — springs back on release |
+| `C` | Recenter the stick + reset the camera |
+| `Y` | Invert the mouse Y axis (persisted) |
+| `V` | Cycle camera (chase · scenic · wing) |
 | `P` / `Esc` | Pause |
 | `R` | Restart |
 | `M` | Mute |
+
+### Flight model
+
+The glider runs an energy model (see `src/game/flightPhysics.ts`): diving converts
+altitude into airspeed and climbing spends it, a banked wing turns (coordinated turn
+∝ sin(bank)) and auto-levels when the stick is neutral, and pulling up too hard at
+low speed bleeds into a **stall** — the nose drops on its own and authority returns
+as speed builds. Tuning lives in the exported `FLIGHT_TUNING` / `CAMERA_TUNING`
+tables; every rate is expressed in 1/s or rad/s so the feel is identical at any
+frame rate. The camera is a damped chase that inherits 35 % of the glider's roll,
+leans into turns with velocity look-ahead, and widens its FOV from 65° to 85° with
+speed.
+
+### Scene hierarchy & colliders
+
+```
+Scene
+├── mainCam (FreeCamera)          ← smoothed by flightCamera.ts each tick
+├── gliderRig.root (TransformNode)← yaw/pitch/roll written by syncGliderMesh()
+│   ├── leftTip / rightTip        ← trail-ribbon anchors
+│   └── thrusterGlow              ← emissive feedback for boost
+├── DynamicTerrain                ← streamed heightfield (±830 m around camera)
+├── landmarks / props (per cell)  ← streamed within LANDMARK_MAX_DIST
+└── JoltTerrainWorld (WASM)       ← analytic heightfield + landmark colliders
+```
+
+Collision is **not** mesh-based: `JoltTerrainWorld.checkFlightCollision(x, y, z, r)`
+samples the same heightfield plus each landmark's bounding shape, so you can add a
+new collider by registering it with the Jolt world (see `joltWorld.ts`) rather than
+adding render geometry.
 
 ### Controls (mobile)
 
@@ -58,6 +98,7 @@ use the on-screen buttons for camera, audio and pause.
 ```bash
 npm install          # dependencies
 npm run dev          # dev server on http://localhost:3000
+npm test             # flight-model unit tests (tsc → node, no framework)
 npm run build        # production build to dist/
 npm run lint         # type check (tsc --noEmit, strict)
 ```
@@ -71,7 +112,11 @@ src/
 ├── App.tsx              # React shell: canvas, HUD, overlays, touch input
 ├── main.tsx             # entry point
 └── game/
-    ├── engine.ts        # game loop, flight model, streaming, camera, atmosphere
+    ├── engine.ts        # game loop, streaming, atmosphere, glue between modules
+    ├── flightInput.ts   # virtual stick, key/mouse/touch bindings, freelook
+    ├── flightPhysics.ts # energy model, bank-to-turn, stall, FLIGHT_TUNING
+    ├── flightCamera.ts  # damped chase, roll inherit, look-ahead, CAMERA_TUNING
+    ├── mathUtils.ts     # clamp / frame-rate-independent exponential smoothing
     ├── biomes.ts        # pure procedural math: noise, climate, height, spawn
     ├── joltWorld.ts     # Jolt WASM wrapper: collision queries, crash debris
     ├── worldBuilder.ts  # procedural mesh generation (glider, landmarks, trees)
@@ -79,6 +124,8 @@ src/
     ├── shaders.ts       # GLSL sources + material factories
     ├── audio.ts         # procedural Web Audio graph
     └── types.ts         # shared types and wing profiles
+tests/
+└── flightPhysics.test.ts# 28 deterministic checks on the flight model
 ```
 
 ## Repository

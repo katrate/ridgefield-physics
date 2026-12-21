@@ -18,6 +18,10 @@ const INITIAL_HUD: HudSnapshot = {
   altitude: 86,
   agl: 50,
   boost: 100,
+  stalled: false,
+  invertY: false,
+  tucked: false,
+  braking: false,
   headingDeg: 0,
   inThermal: false,
   skimming: false,
@@ -138,6 +142,17 @@ export default function App() {
     }
   };
 
+  // A crash or pause can unmount the touch surface mid-gesture, so the
+  // touchend handler never runs and the stale identifier would block every
+  // future touch. Clear it whenever we leave active flight.
+  useEffect(() => {
+    if (hud.mode === 'playing') return;
+    touchIdRef.current = null;
+    touchOriginRef.current = null;
+    engineRef.current?.setTouchSteer(false, 0, 0);
+    engineRef.current?.setTouchBoost(false);
+  }, [hud.mode]);
+
   const selectedWing = WING_PROFILES.find((w) => w.id === hud.activeWing) ?? WING_PROFILES[0];
   const isTouchDevice =
     typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
@@ -252,7 +267,7 @@ export default function App() {
                 </>
               ) : (
                 <>
-                  Mouse pitch &amp; look <span className="mx-1.5" aria-hidden="true">·</span> WASD move <span className="mx-1.5" aria-hidden="true">·</span> Space boost <span className="mx-1.5" aria-hidden="true">·</span> C camera <span className="mx-1.5" aria-hidden="true">·</span> M audio
+                  Mouse stick steers <span className="mx-1.5" aria-hidden="true">·</span> W/S pitch · A/D rudder <span className="mx-1.5" aria-hidden="true">·</span> Space tuck · Shift airbrake · B boost <span className="mx-1.5" aria-hidden="true">·</span> RMB freelook · C recenter · V camera · M audio
                 </>
               )}
             </div>
@@ -263,9 +278,35 @@ export default function App() {
       {/* ==================== MINIMAL ACTIVE FLIGHT HUD ==================== */}
       {(hud.mode === 'playing' || hud.mode === 'paused' || hud.mode === 'starting') && (
         <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between p-4 md:p-6">
-          {/* Subtle center aim dot */}
+          {/* Virtual-stick reticle: the ring is fixed at screen center, the dot
+              shows where the stick is deflected (driven by --sx/--sy). */}
           {hud.mode === 'playing' && (
-            <div className="pointer-events-none fixed left-1/2 top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white/60 bg-white/25 shadow-sm" />
+            <div
+              id="steer-reticle"
+              className="pointer-events-none fixed left-1/2 top-1/2 h-16 w-16 -translate-x-1/2 -translate-y-1/2"
+              aria-hidden="true"
+            >
+              <div className="absolute inset-0 rounded-full border border-white/35" />
+              <div className="absolute left-1/2 top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white/60 bg-white/25 shadow-sm" />
+              {/* Amber stick dot: no Tailwind `translate` utility here — v4 emits
+                  the standalone CSS `translate` property, which composes with (and
+                  would double up) the inline `transform` below, which already
+                  carries the -50% centring itself. */}
+              <div
+                className="absolute left-1/2 top-1/2 h-2 w-2 rounded-full bg-amber-300/90 shadow-[0_0_6px_rgba(251,191,36,0.7)]"
+                style={{ transform: 'translate(calc(-50% + var(--sx, 0px)), calc(-50% + var(--sy, 0px)))' }}
+              />
+            </div>
+          )}
+
+          {/* Stall warning */}
+          {hud.mode === 'playing' && hud.stalled && (
+            <div
+              role="status"
+              className="fixed left-1/2 top-[38%] -translate-x-1/2 rounded-lg border border-red-400/50 bg-red-600/30 px-4 py-1.5 text-xs font-bold tracking-[0.2em] text-red-100 backdrop-blur-md"
+            >
+              STALL — DROP THE NOSE
+            </div>
           )}
 
           {/* Discreet pointer lock prompt when flying unlocked on desktop */}
@@ -342,6 +383,16 @@ export default function App() {
                     style={{ width: `${hud.boost}%` }}
                   />
                 </div>
+                {hud.tucked && (
+                  <span className="rounded border border-sky-300/40 bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-sky-100">
+                    TUCK
+                  </span>
+                )}
+                {hud.braking && (
+                  <span className="rounded border border-rose-300/40 bg-rose-500/25 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-rose-100">
+                    AIRBRAKE
+                  </span>
+                )}
               </div>
             </div>
 
@@ -366,12 +417,24 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => engineRef.current?.cycleCamera()}
-                title="Switch camera (C)"
+                title="Switch camera (V)"
                 aria-label="Switch camera view"
                 className="flex h-9 items-center gap-1.5 rounded-lg border border-white/15 bg-slate-950/40 px-2.5 text-[11px] font-medium text-white backdrop-blur-md transition hover:bg-slate-950/70"
               >
                 <Camera className="h-3.5 w-3.5" />
                 <span className="hidden capitalize sm:inline">{hud.cameraMode}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.toggleInvertY()}
+                title="Invert Y axis (Y)"
+                aria-label="Invert Y axis"
+                aria-pressed={hud.invertY}
+                className={`flex h-9 w-9 items-center justify-center rounded-lg border border-white/15 bg-slate-950/40 text-[11px] font-semibold backdrop-blur-md transition hover:bg-slate-950/70 ${
+                  hud.invertY ? 'text-amber-300 border-amber-300/50' : 'text-white'
+                }`}
+              >
+                Y
               </button>
               <button
                 type="button"

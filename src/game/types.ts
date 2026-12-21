@@ -56,6 +56,14 @@ export interface HudSnapshot {
   altitude: number;
   agl: number;
   boost: number; // 0..100
+  /** True while the wing has lost lift (stall warning). */
+  stalled: boolean;
+  /** Current Y-axis inversion setting for the virtual stick. */
+  invertY: boolean;
+  /** Dive tuck held (Space) — drag reduced, top speed raised. */
+  tucked: boolean;
+  /** Airbrake / flare held (Shift) — drag raised, low-speed lift helped. */
+  braking: boolean;
   headingDeg: number;
   inThermal: boolean;
   skimming: boolean;

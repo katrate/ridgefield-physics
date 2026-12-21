@@ -2,6 +2,7 @@ node_modules/
 build/
 dist/
 coverage/
+.tmp-tests/
 .DS_Store
 *.log
 .env*

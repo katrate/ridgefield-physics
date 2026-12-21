@@ -42,6 +42,10 @@ import {
   WATER_LEVEL,
 } from './biomes';
 import { JoltTerrainWorld } from './joltWorld';
+import { FlightInput } from './flightInput';
+import { stepFlightModel, type FlightState } from './flightPhysics';
+import { expAlpha } from './mathUtils';
+import { FlightCamera, type CameraFrame } from './flightCamera';
 import type {
   BiomeId,
   CameraMode,
@@ -49,6 +53,7 @@ import type {
   HudSnapshot,
   LocationDef,
   WingId,
+  WingProfile,
 } from './types';
 import { WING_PROFILES } from './types';
 import {
@@ -264,19 +269,27 @@ export class CloudlineEngine {
   private boulderTemplates = new Map<BiomeId, Mesh>();
   private fernTemplate: Mesh;
 
-  // Flight physics state
+  // Flight physics state (owned by flightPhysics.ts — see FlightState)
   private pos = new Vector3(0, 86, 0);
-  private yaw = 0;
-  private pitch = -0.05;
-  private roll = 0;
-  private speed = 38;
+  private flight: FlightState = {
+    yaw: 0,
+    pitch: -0.05,
+    roll: 0,
+    speed: 38,
+    boost: 100,
+    tuck: 0,
+    brake: 0,
+    lift: 1,
+  };
+  /** World-space velocity of the glider (m/s) — feeds camera look-ahead. */
+  private velocity = new Vector3();
+  /** Extra vertical speed (m/s) granted by thermal updrafts. */
   private vyExtra = 0;
 
   private mode: GameMode = 'title';
   private cameraMode: CameraMode = 'chase';
   private activeWing: WingId = 'swift';
 
-  private boost = 100;
   private inThermal = false;
   private skimming = false;
   private skimAudioCooldown = 0;
@@ -291,23 +304,33 @@ export class CloudlineEngine {
   private timeOfDay = 0.72;
   private disposed = false;
 
-  // Input
-  private keys = new Set<string>();
-  private pointerSteerActive = false;
-  private pointerSteerX = 0;
-  private pointerSteerY = 0;
-  private boostingTouch = false;
-  private mouseDragging = false;
-  private lastMouseX = 0;
-  private lastMouseY = 0;
+  // Input / camera controllers (see flightInput.ts, flightCamera.ts)
+  private readonly flightInput: FlightInput;
+  private readonly flightCamera: FlightCamera;
+  private readonly camFrame: CameraFrame = {
+    dt: 0,
+    mode: 'chase',
+    crashed: false,
+    gliderPos: new Vector3(),
+    yaw: 0,
+    pitch: 0,
+    roll: 0,
+    velocity: new Vector3(),
+    speed: 0,
+    cruiseSpeed: 36,
+    maxSpeed: 88,
+    shake: 0,
+    lookDX: 0,
+    lookDY: 0,
+    freelookActive: false,
+  };
+  /** DOM dot inside the center reticle; written imperatively (no React render). */
+  private steerReticle: HTMLElement | null = null;
+  private lastReticleX = 0;
+  private lastReticleY = 0;
+
   private pointerLocked = false;
-  private skipPointerLockEvents = 0;
-  private boundMouseMove: (e: MouseEvent) => void;
-  private boundMouseDown: (e: MouseEvent) => void;
-  private boundMouseUp: () => void;
-  private boundMouseLeave: () => void;
   private boundPointerLockChange: () => void;
-  private boundBlur: () => void;
 
   // Smooth atmosphere tracking
   private curSkyTop = new Color3(0.15, 0.36, 0.68);
@@ -329,7 +352,6 @@ export class CloudlineEngine {
   // Event handler refs
   private boundResize: () => void;
   private boundKeyDown: (e: KeyboardEvent) => void;
-  private boundKeyUp: (e: KeyboardEvent) => void;
   private boundContextLost: (e: Event) => void;
   private boundContextRestored: () => void;
 
@@ -341,7 +363,7 @@ export class CloudlineEngine {
     // Pick a genuine random spawn location and scenic time of day on load
     const initialSpawn = findRandomSpawn();
     this.pos.set(initialSpawn.x, initialSpawn.y, initialSpawn.z);
-    this.yaw = initialSpawn.yaw;
+    this.flight.yaw = initialSpawn.yaw;
     this.timeOfDay = SCENIC_TIMES[Math.floor(Math.random() * SCENIC_TIMES.length)];
 
     this.engine = new Engine(canvas, true, {
@@ -361,7 +383,11 @@ export class CloudlineEngine {
 
     this.camera = new FreeCamera(
       'mainCam',
-      new Vector3(this.pos.x - Math.sin(this.yaw) * 16, this.pos.y + 6, this.pos.z - Math.cos(this.yaw) * 16),
+      new Vector3(
+        this.pos.x - Math.sin(this.flight.yaw) * 16,
+        this.pos.y + 6,
+        this.pos.z - Math.cos(this.flight.yaw) * 16,
+      ),
       this.scene,
     );
     this.camera.minZ = 0.6;
@@ -521,7 +547,6 @@ export class CloudlineEngine {
 
     this.boundResize = () => this.engine.resize();
     this.boundKeyDown = (e: KeyboardEvent) => this.handleKeyDown(e);
-    this.boundKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
     this.boundContextLost = (e: Event) => {
       // preventDefault() is required or the browser never restores the context.
       e.preventDefault();
@@ -535,48 +560,26 @@ export class CloudlineEngine {
       this.emitHud();
     };
 
-    this.boundMouseMove = (e: MouseEvent) => this.handleMouseMove(e);
-    this.boundMouseDown = (e: MouseEvent) => {
-      if (this.mode !== 'playing' || e.button !== 0) return;
-      this.audio.unlock();
-      if (!this.pointerLocked) {
+    // FlightInput owns every flight-axis listener (mouse/keyboard steering);
+    // the engine keeps only pointer-lock UX and UI keys.
+    this.flightInput = new FlightInput(
+      canvas,
+      () => this.mode === 'playing',
+      () => {
+        this.audio.unlock();
         this.requestMouseLock();
-      }
-      this.mouseDragging = true;
-      this.lastMouseX = e.clientX;
-      this.lastMouseY = e.clientY;
-    };
-    this.boundMouseUp = () => {
-      this.mouseDragging = false;
-    };
-    this.boundMouseLeave = () => {
-      this.mouseDragging = false;
-    };
+      },
+    );
+    this.flightCamera = new FlightCamera(this.camera);
     this.boundPointerLockChange = () => {
       this.pointerLocked = document.pointerLockElement === this.canvas;
-      this.mouseDragging = false;
-      if (this.pointerLocked) {
-        // Ignore the initial synthetic jump event browsers fire right when pointer lock engages
-        this.skipPointerLockEvents = 2;
-      }
+      this.flightInput.onPointerLockChanged(this.pointerLocked);
       this.emitHud();
-    };
-    this.boundBlur = () => {
-      this.keys.clear();
-      this.mouseDragging = false;
-      this.boostingTouch = false;
-      this.pointerSteerActive = false;
     };
 
     window.addEventListener('resize', this.boundResize);
     window.addEventListener('keydown', this.boundKeyDown);
-    window.addEventListener('keyup', this.boundKeyUp);
-    window.addEventListener('mouseup', this.boundMouseUp);
-    window.addEventListener('blur', this.boundBlur);
     document.addEventListener('pointerlockchange', this.boundPointerLockChange);
-    canvas.addEventListener('mousemove', this.boundMouseMove);
-    canvas.addEventListener('mousedown', this.boundMouseDown);
-    canvas.addEventListener('mouseleave', this.boundMouseLeave);
     canvas.addEventListener('webglcontextlost', this.boundContextLost);
     canvas.addEventListener('webglcontextrestored', this.boundContextRestored);
 
@@ -1005,14 +1008,16 @@ export class CloudlineEngine {
 
   private handleKeyDown(e: KeyboardEvent): void {
     const code = e.code;
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
-      e.preventDefault();
-    }
-    this.keys.add(code);
     this.audio.unlock();
 
     if (code === 'KeyC') {
+      // Spec: recenter the virtual stick and reset the freelook camera.
+      this.flightInput.recenter();
+      this.flightCamera.recenter();
+    } else if (code === 'KeyV') {
       this.cycleCamera();
+    } else if (code === 'KeyY') {
+      this.toggleInvertY();
     } else if (code === 'KeyM') {
       this.toggleMute();
     } else if (code === 'KeyP' || code === 'Escape') {
@@ -1034,27 +1039,27 @@ export class CloudlineEngine {
     }
 
     // Clear all held keys and pointer states so restarts never carry stale turn/bank input
-    this.keys.clear();
-    this.pointerSteerActive = false;
-    this.pointerSteerX = 0;
-    this.pointerSteerY = 0;
-    this.boostingTouch = false;
-    this.mouseDragging = false;
-    this.skipPointerLockEvents = 2;
+    this.flightInput.reset();
+    this.flightCamera.recenter();
 
     // Random spawn location, heading, and natural daylight phase on every flight!
     const spawn = findRandomSpawn();
     this.pos.set(spawn.x, spawn.y, spawn.z);
-    this.yaw = spawn.yaw;
-    this.pitch = -0.04;
-    this.roll = 0;
+    const wing = this.getWingProfile();
+    Object.assign(this.flight, {
+      yaw: spawn.yaw,
+      pitch: -0.04,
+      roll: 0,
+      speed: wing.cruiseSpeed + 6,
+      boost: 100,
+      tuck: 0,
+      brake: 0,
+      lift: 1,
+    });
     this.timeOfDay = SCENIC_TIMES[Math.floor(Math.random() * SCENIC_TIMES.length)];
 
-    const wing = this.getWingProfile();
-    this.speed = wing.cruiseSpeed + 6;
     this.vyExtra = 0;
-
-    this.boost = 100;
+    this.velocity.set(0, 0, 0);
     this.inThermal = false;
     this.skimming = false;
     this.shakeAmount = 0;
@@ -1064,17 +1069,7 @@ export class CloudlineEngine {
 
     // Immediately orient glider & camera level behind the new spawn so frame 1 is dead-center
     this.syncGliderMesh();
-    const fx = Math.sin(this.yaw);
-    const fz = Math.cos(this.yaw);
-    this.camera.position.set(
-      this.pos.x - fx * 13.5,
-      this.pos.y + 4.4 - this.pitch * 2.8,
-      this.pos.z - fz * 13.5,
-    );
-    this.camera.setTarget(
-      new Vector3(this.pos.x + fx * 22, this.pos.y + Math.sin(this.pitch) * 14, this.pos.z + fz * 22),
-    );
-    this.camera.rotation.z = 0;
+    this.flightCamera.reset(this.pos, this.flight.yaw, this.flight.pitch);
 
     this.terrainNormalsDirty = true;
     this.terrain?.update(true);
@@ -1133,19 +1128,19 @@ export class CloudlineEngine {
     this.mode = 'title';
     this.worldFillPending = false;
     this.releaseMouseLock();
-    this.keys.clear();
-    this.mouseDragging = false;
-    this.pointerSteerActive = false;
-    this.boostingTouch = false;
+    this.flightInput.reset();
+    this.flightCamera.recenter();
     this.crashReason = null;
     this.clearTrails();
     for (const m of this.debrisMeshes) m.setEnabled(false);
     const spawn = findRandomSpawn();
     this.pos.set(spawn.x, spawn.y, spawn.z);
-    this.yaw = spawn.yaw;
-    this.pitch = -0.05;
-    this.roll = 0;
-    this.speed = this.getWingProfile().cruiseSpeed;
+    this.flight.yaw = spawn.yaw;
+    this.flight.pitch = -0.05;
+    this.flight.roll = 0;
+    this.flight.speed = this.getWingProfile().cruiseSpeed;
+    this.flight.lift = 1;
+    this.velocity.set(0, 0, 0);
     this.emitHud();
   }
 
@@ -1176,14 +1171,17 @@ export class CloudlineEngine {
   }
 
   public setTouchSteer(active: boolean, nx: number, ny: number): void {
-    this.pointerSteerActive = active;
-    this.pointerSteerX = Math.max(-1, Math.min(1, nx));
-    this.pointerSteerY = Math.max(-1, Math.min(1, ny));
+    this.flightInput.setTouchSteer(active, nx, ny);
   }
 
   public setTouchBoost(active: boolean): void {
     this.audio.unlock();
-    this.boostingTouch = active;
+    this.flightInput.setTouchBoost(active);
+  }
+
+  public toggleInvertY(): void {
+    this.flightInput.toggleInvertY();
+    this.emitHud();
   }
 
   private clearTrails(): void {
@@ -1273,18 +1271,20 @@ export class CloudlineEngine {
 
     if (this.mode === 'title') {
       const targetGround = Math.max(WATER_LEVEL, sampleHeight(this.pos.x, this.pos.z));
-      this.yaw += Math.sin(this.worldTime * 0.2) * 0.14 * dt;
-      this.roll = -Math.sin(this.worldTime * 0.2) * 0.26;
+      const f = this.flight;
+      f.yaw += Math.sin(this.worldTime * 0.2) * 0.14 * dt;
+      f.roll = -Math.sin(this.worldTime * 0.2) * 0.26;
       const desiredY = Math.max(targetGround + 42, 78 + Math.sin(this.worldTime * 0.4) * 14);
-      this.pitch = Math.max(-0.22, Math.min(0.24, (desiredY - this.pos.y) * 0.02));
-      this.speed = wing.cruiseSpeed * 0.88;
+      f.pitch = Math.max(-0.22, Math.min(0.24, (desiredY - this.pos.y) * 0.02));
+      f.speed = wing.cruiseSpeed * 0.88;
 
-      const fx = Math.sin(this.yaw) * Math.cos(this.pitch);
-      const fy = Math.sin(this.pitch);
-      const fz = Math.cos(this.yaw) * Math.cos(this.pitch);
-      this.pos.x += fx * this.speed * dt;
-      this.pos.y += fy * this.speed * dt;
-      this.pos.z += fz * this.speed * dt;
+      const fx = Math.sin(f.yaw) * Math.cos(f.pitch);
+      const fy = Math.sin(f.pitch);
+      const fz = Math.cos(f.yaw) * Math.cos(f.pitch);
+      this.pos.x += fx * f.speed * dt;
+      this.pos.y += fy * f.speed * dt;
+      this.pos.z += fz * f.speed * dt;
+      this.velocity.set(fx * f.speed, fy * f.speed, fz * f.speed);
 
       this.syncGliderMesh();
       this.updateCamera(dt, false);
@@ -1349,87 +1349,35 @@ export class CloudlineEngine {
     }
   }
 
-  private handleMouseMove(e: MouseEvent): void {
-    if (this.mode !== 'playing') return;
+  private stepActiveFlight(dt: number, wing: WingProfile): void {
+    // Input → physics: a single step produces attitude, energy, stall and sink.
+    const controls = this.flightInput.sample(dt);
+    const diag = stepFlightModel(this.flight, controls, wing, dt);
 
-    if (this.pointerLocked) {
-      if (this.skipPointerLockEvents > 0) {
-        this.skipPointerLockEvents -= 1;
-        return;
-      }
-      const mx = Math.max(-60, Math.min(60, e.movementX));
-      const my = Math.max(-60, Math.min(60, e.movementY));
-      this.yaw += mx * 0.0026;
-      this.pitch = Math.max(-1.05, Math.min(0.92, this.pitch - my * 0.0026));
-      return;
+    // Mirror the virtual-stick position onto the center reticle. This is a
+    // direct DOM transform write so the HUD never re-renders at mouse rate.
+    // The element mounts/unmounts with React, so re-query lazily.
+    if (!this.steerReticle || !document.contains(this.steerReticle)) {
+      this.steerReticle = document.getElementById('steer-reticle');
+      // Fresh element (pause → resume remounts it): the cached values would
+      // otherwise skip the first write and leave the dot centred while the
+      // stick is still deflected.
+      this.lastReticleX = Number.NaN;
+      this.lastReticleY = Number.NaN;
     }
-
-    if (this.mouseDragging) {
-      const dx = Math.max(-60, Math.min(60, e.clientX - this.lastMouseX));
-      const dy = Math.max(-60, Math.min(60, e.clientY - this.lastMouseY));
-      this.lastMouseX = e.clientX;
-      this.lastMouseY = e.clientY;
-      this.yaw += dx * 0.0042;
-      this.pitch = Math.max(-1.05, Math.min(0.92, this.pitch - dy * 0.0042));
-    }
-  }
-
-  private stepActiveFlight(dt: number, wing: (typeof WING_PROFILES)[number]): void {
-    let moveForward = 0;
-    let moveRight = 0;
-    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) moveForward += 1;
-    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) moveForward -= 1;
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) moveRight += 1;
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) moveRight -= 1;
-
-    let keyPitch = 0;
-    if (this.keys.has('KeyE')) keyPitch += 1;
-    if (this.keys.has('KeyQ')) keyPitch -= 1;
-
-    const wantBoost =
-      (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.keys.has('Space') || this.boostingTouch) &&
-      this.boost > 2;
-
-    if (this.pointerSteerActive) {
-      this.yaw += this.pointerSteerX * wing.turnRate * 1.15 * dt;
-      this.pitch = Math.max(-1.05, Math.min(0.92, this.pitch - this.pointerSteerY * 1.2 * dt));
-      this.roll += (-this.pointerSteerX * 0.9 - this.roll) * Math.min(1, dt * 6.5);
-    } else {
-      if (keyPitch !== 0) {
-        this.pitch += keyPitch * 1.15 * dt;
-      }
-
-      const targetRoll = -moveRight * 0.92;
-      this.roll += (targetRoll - this.roll) * Math.min(1, dt * 6.5);
-      if (moveRight !== 0) {
-        this.yaw += moveRight * wing.turnRate * 0.95 * dt;
+    const reticle = this.steerReticle;
+    if (reticle) {
+      const rx = Math.round(controls.stickX * 30);
+      const ry = Math.round(controls.stickY * 30);
+      if (rx !== this.lastReticleX || ry !== this.lastReticleY) {
+        this.lastReticleX = rx;
+        this.lastReticleY = ry;
+        reticle.style.setProperty('--sx', `${rx}px`);
+        reticle.style.setProperty('--sy', `${ry}px`);
       }
     }
-    this.pitch = Math.max(-1.05, Math.min(0.92, this.pitch));
 
-    const gravityAccel = -Math.sin(this.pitch) * 26.5;
-    const drag = ((this.speed - wing.cruiseSpeed) * 0.14) / wing.glideRatio;
-    this.speed += (gravityAccel - drag) * dt;
-
-    if (moveForward > 0) {
-      this.speed += wing.boostPower * 0.68 * dt;
-    } else if (moveForward < 0) {
-      this.speed -= 34 * dt;
-    }
-
-    if (wantBoost) {
-      this.speed += wing.boostPower * dt;
-      this.boost = Math.max(0, this.boost - 26 * dt);
-      this.shakeAmount = Math.max(this.shakeAmount, 0.14);
-    } else {
-      this.boost = Math.min(100, this.boost + 3.4 * dt);
-    }
-
-    this.speed = Math.max(10, Math.min(wing.maxSpeed, this.speed));
-
-    const baseSink = 2.6 / wing.glideRatio;
-    const stallLift = Math.max(0, (this.speed - 18) / 28);
-
+    // ------------------------------------------------------------- thermals
     let activeThermalStrength = 0;
     for (const cell of this.streamedCells.values()) {
       for (const th of cell.thermals) {
@@ -1441,23 +1389,21 @@ export class CloudlineEngine {
     }
     this.inThermal = activeThermalStrength > 0;
     if (this.inThermal) {
-      this.vyExtra += (activeThermalStrength - this.vyExtra) * Math.min(1, dt * 3.5);
-      this.boost = Math.min(100, this.boost + 18 * dt);
+      this.vyExtra += (activeThermalStrength - this.vyExtra) * expAlpha(3.5, dt);
+      this.flight.boost = Math.min(100, this.flight.boost + 18 * dt);
     } else {
-      this.vyExtra *= Math.max(0, 1 - dt * 2.4);
+      this.vyExtra *= Math.exp(-2.4 * dt);
     }
 
-    const fx = Math.sin(this.yaw) * Math.cos(this.pitch);
-    const fy = Math.sin(this.pitch);
-    const fz = Math.cos(this.yaw) * Math.cos(this.pitch);
-    const rx = Math.cos(this.yaw);
-    const rz = -Math.sin(this.yaw);
-
-    const strafe = moveRight * 14;
-    const forwardSpeed = moveForward < 0 ? Math.max(-8, this.speed - 24) : this.speed;
-    const vx = fx * forwardSpeed + rx * strafe;
-    const vy = fy * this.speed - baseSink * (1.2 - stallLift * 0.45) + this.vyExtra;
-    const vz = fz * forwardSpeed + rz * strafe;
+    // ------------------------------------------------------- position step
+    const f = this.flight;
+    const fx = Math.sin(f.yaw) * Math.cos(f.pitch);
+    const fy = Math.sin(f.pitch);
+    const fz = Math.cos(f.yaw) * Math.cos(f.pitch);
+    const vx = fx * f.speed;
+    const vy = fy * f.speed - diag.sink + this.vyExtra;
+    const vz = fz * f.speed;
+    this.velocity.set(vx, vy, vz);
 
     this.pos.x += vx * dt;
     this.pos.y += vy * dt;
@@ -1465,7 +1411,7 @@ export class CloudlineEngine {
 
     if (this.pos.y > 320) {
       this.pos.y = 320;
-      if (this.pitch > 0) this.pitch *= 0.85;
+      if (f.pitch > 0) f.pitch *= 0.85;
     }
 
     const col = this.joltWorld.checkFlightCollision(this.pos.x, this.pos.y, this.pos.z, 1.45);
@@ -1476,7 +1422,7 @@ export class CloudlineEngine {
       this.releaseMouseLock();
       this.crashReason = col.hitName;
       this.shakeAmount = 1.1;
-      this.audio.playImpact(Math.min(1.5, this.speed / 55));
+      this.audio.playImpact(Math.min(1.5, f.speed / 55));
       this.joltWorld.triggerCrash(
         this.pos.x,
         this.pos.y,
@@ -1492,9 +1438,9 @@ export class CloudlineEngine {
       return;
     }
 
-    this.skimming = agl < 11.5 && this.speed > 26;
+    this.skimming = agl < 11.5 && f.speed > 26;
     if (this.skimming) {
-      this.boost = Math.min(100, this.boost + 24 * dt);
+      f.boost = Math.min(100, f.boost + 24 * dt);
       this.skimAudioCooldown -= dt;
       if (this.skimAudioCooldown <= 0) {
         this.skimAudioCooldown = 0.55;
@@ -1509,7 +1455,7 @@ export class CloudlineEngine {
     }
     this.joltWorld.step(dt);
 
-    const glowTarget = wantBoost ? BOOST_GLOW_COLOR : getTrimGlowColor(wing.trimColor);
+    const glowTarget = diag.boosting ? BOOST_GLOW_COLOR : getTrimGlowColor(wing.trimColor);
     const glow = this.gliderRig.thrusterGlow.emissiveColor;
     if (glow.r !== glowTarget.r || glow.g !== glowTarget.g || glow.b !== glowTarget.b) {
       glow.copyFrom(glowTarget);
@@ -1518,77 +1464,44 @@ export class CloudlineEngine {
     this.updateTrailRibbon(this.leftTrail, this.gliderRig.leftTip.getAbsolutePosition(), true);
     this.updateTrailRibbon(this.rightTrail, this.gliderRig.rightTip.getAbsolutePosition(), true);
 
+    // Boost rumble + a light buffet while the wing is stalled.
+    if (diag.boosting) this.shakeAmount = Math.max(this.shakeAmount, 0.14);
+    if (diag.stalled) this.shakeAmount = Math.max(this.shakeAmount, 0.1);
     this.shakeAmount = Math.max(0, this.shakeAmount - dt * 1.9);
     this.updateCamera(dt, false);
 
-    const speedNorm = (this.speed - 18) / (wing.maxSpeed - 18);
-    this.audio.updateFlight(speedNorm, this.roll, this.inThermal, wantBoost, true);
+    const speedNorm = (f.speed - 18) / (wing.maxSpeed - 18);
+    this.audio.updateFlight(speedNorm, f.roll, this.inThermal, diag.boosting, true);
   }
 
   private syncGliderMesh(): void {
     this.gliderRig.root.position.copyFrom(this.pos);
-    const q = Quaternion.RotationYawPitchRoll(this.yaw, -this.pitch, this.roll);
+    const f = this.flight;
+    const q = Quaternion.RotationYawPitchRoll(f.yaw, -f.pitch, f.roll);
     this.gliderRig.root.rotationQuaternion = q;
   }
 
   private updateCamera(dt: number, crashed: boolean): void {
-    const fx = Math.sin(this.yaw);
-    const fz = Math.cos(this.yaw);
-    const desired = new Vector3();
-    const lookTarget = new Vector3();
-
-    if (crashed) {
-      desired.set(this.pos.x - fx * 22, this.pos.y + 12, this.pos.z - fz * 22);
-      lookTarget.copyFrom(this.pos);
-    } else if (this.cameraMode === 'wing') {
-      desired.set(this.pos.x + fx * 1.15, this.pos.y + 0.65, this.pos.z + fz * 1.15);
-      lookTarget.set(
-        this.pos.x + fx * 80,
-        this.pos.y + Math.sin(this.pitch) * 68,
-        this.pos.z + fz * 80,
-      );
-    } else if (this.cameraMode === 'scenic') {
-      desired.set(
-        this.pos.x - fx * 21,
-        this.pos.y + 8.5 - this.pitch * 4,
-        this.pos.z - fz * 21,
-      );
-      lookTarget.set(
-        this.pos.x + fx * 28,
-        this.pos.y + Math.sin(this.pitch) * 20 - 1.5,
-        this.pos.z + fz * 28,
-      );
-    } else {
-      desired.set(
-        this.pos.x - fx * 13.5,
-        this.pos.y + 4.4 - this.pitch * 2.8,
-        this.pos.z - fz * 13.5,
-      );
-      lookTarget.set(
-        this.pos.x + fx * 22,
-        this.pos.y + Math.sin(this.pitch) * 14,
-        this.pos.z + fz * 22,
-      );
-    }
-
-    const camGround = Math.max(WATER_LEVEL, sampleHeight(desired.x, desired.z));
-    if (desired.y < camGround + 2.5) {
-      desired.y = camGround + 2.5;
-    }
-
-    const lerpRate = this.cameraMode === 'wing' && !crashed ? 1 : Math.min(1, dt * (crashed ? 3.5 : 8.5));
-    Vector3.LerpToRef(this.camera.position, desired, lerpRate, this.camera.position);
-
-    if (this.shakeAmount > 0.01) {
-      this.camera.position.x += (Math.random() - 0.5) * this.shakeAmount * 1.4;
-      this.camera.position.y += (Math.random() - 0.5) * this.shakeAmount * 1.4;
-    }
-
-    this.camera.setTarget(lookTarget);
-    this.camera.rotation.z = this.cameraMode === 'wing' ? this.roll * 0.72 : this.roll * 0.14;
-
-    const targetFov = this.mode === 'title' ? 0.92 : 0.86 + Math.max(0, (this.speed - 28) / 80) * 0.28;
-    this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 4.2);
+    const f = this.flight;
+    const wing = this.getWingProfile();
+    const frame = this.camFrame;
+    frame.dt = dt;
+    frame.mode = this.cameraMode;
+    frame.crashed = crashed;
+    frame.gliderPos.copyFrom(this.pos);
+    frame.yaw = f.yaw;
+    frame.pitch = f.pitch;
+    frame.roll = f.roll;
+    frame.velocity.copyFrom(this.velocity);
+    frame.speed = f.speed;
+    frame.cruiseSpeed = wing.cruiseSpeed;
+    frame.maxSpeed = wing.maxSpeed;
+    frame.shake = this.shakeAmount;
+    const controls = this.flightInput.controls;
+    frame.lookDX = crashed ? 0 : controls.lookDX;
+    frame.lookDY = crashed ? 0 : controls.lookDY;
+    frame.freelookActive = controls.freelookActive && !crashed;
+    this.flightCamera.update(frame);
 
     this.gliderRig.root.setEnabled(this.cameraMode !== 'wing' || crashed);
   }
@@ -1750,14 +1663,18 @@ export class CloudlineEngine {
 
   private emitHud(): void {
     const groundY = Math.max(WATER_LEVEL, sampleHeight(this.pos.x, this.pos.z));
-    const heading = ((Math.round((this.yaw * 180) / Math.PI) % 360) + 360) % 360;
+    const heading = ((Math.round((this.flight.yaw * 180) / Math.PI) % 360) + 360) % 360;
 
     this.onHud({
       mode: this.mode,
-      speedKmh: Math.round(this.speed * 3.6),
+      speedKmh: Math.round(this.flight.speed * 3.6),
       altitude: Math.round(this.pos.y),
       agl: Math.max(0, Math.round(this.pos.y - groundY)),
-      boost: Math.round(this.boost),
+      boost: Math.round(this.flight.boost),
+      stalled: this.mode === 'playing' && this.flight.lift < 0.75,
+      invertY: this.flightInput.isInvertedY,
+      tucked: this.flight.tuck > 0.5,
+      braking: this.flight.brake > 0.5,
       headingDeg: heading,
       inThermal: this.inThermal,
       skimming: this.skimming,
@@ -1775,15 +1692,10 @@ export class CloudlineEngine {
     this.disposed = true;
     window.removeEventListener('resize', this.boundResize);
     window.removeEventListener('keydown', this.boundKeyDown);
-    window.removeEventListener('keyup', this.boundKeyUp);
-    window.removeEventListener('mouseup', this.boundMouseUp);
-    window.removeEventListener('blur', this.boundBlur);
     document.removeEventListener('pointerlockchange', this.boundPointerLockChange);
-    this.canvas.removeEventListener('mousemove', this.boundMouseMove);
-    this.canvas.removeEventListener('mousedown', this.boundMouseDown);
-    this.canvas.removeEventListener('mouseleave', this.boundMouseLeave);
     this.canvas.removeEventListener('webglcontextlost', this.boundContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.boundContextRestored);
+    this.flightInput.dispose();
 
     this.clearTrails();
     for (const tpl of this.treeTemplates.values()) {
