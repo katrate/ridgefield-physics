@@ -19,8 +19,13 @@ stay airborne as long as you can.
   the trees.
 - **Crash & debris** — touching terrain or a stone structure ends the flight; the
   glider tumbles through real Jolt-physics debris.
-- **Procedural landmarks** — arches, spires, aqueducts, shrines and ruins stream in and
-  out as you fly, with a discovery chime when you find one.
+- **Procedural landmarks** — arches, spires, aqueducts, shrines, ruins, tiered pagodas,
+  rune-stone circles, domed observatories and glowing monoliths stream in and out as you
+  fly, with a discovery chime when you find one.
+- **Procedural forests** — most trees follow a hand-tuned skeleton, but roughly a quarter
+  of each forest grows with a **space-colonization** algorithm instead: attractor points
+  fill the crown, branches fork toward them until every one is consumed, and each free
+  tip gets a puff of **blossom** foliage tinted to its biome.
 - **Day/night cycle** — a full 360 s cycle drives the sky shader, fog, sun and water.
 
 Everything — terrain, meshes, textures, sound — is generated at runtime. There are no
@@ -93,12 +98,27 @@ use the on-screen buttons for camera, audio and pause.
 - **Web Audio** — fully procedural wind, thermal and impact sound (no audio files)
 - **Tailwind CSS 4** — HUD styling
 
+### Rendering
+
+Everything is lit through the standard-material pipeline plus custom GLSL, with a
+`DefaultRenderingPipeline` on top:
+
+- **Procedural surface detail** — noise-derived normal, roughness and ambient-occlusion
+  maps for terrain, foliage and stone (no texture downloads)
+- **Soft directional shadows** — one shadow map with a shared 9-tap Poisson PCF block
+  injected into the terrain and foliage shaders; sun diffuse, specular and subsurface
+  back-light are all shadowed, and the ortho frustum follows the player
+- **Subsurface scattering** — back-light transmission through leaf and blossom canopies
+- **Water** — planar reflections, caustics and a fresnel rim
+- **Atmosphere** — volumetric fog, emissive bloom on glow materials, and ACES filmic
+  tonemapping with FXAA, grain and a light sharpen pass
+
 ## Development
 
 ```bash
 npm install          # dependencies
 npm run dev          # dev server on http://localhost:3000
-npm test             # flight-model unit tests (tsc → node, no framework)
+npm test             # unit tests: flight model + world builder (tsc → node, no framework)
 npm run build        # production build to dist/
 npm run lint         # type check (tsc --noEmit, strict)
 ```
@@ -125,7 +145,8 @@ src/
     ├── audio.ts         # procedural Web Audio graph
     └── types.ts         # shared types and wing profiles
 tests/
-└── flightPhysics.test.ts# 28 deterministic checks on the flight model
+├── flightPhysics.test.ts# 28 deterministic checks on the flight model
+└── worldBuilder.test.ts # 26 headless (NullEngine) checks on landmarks + trees
 ```
 
 ## Repository

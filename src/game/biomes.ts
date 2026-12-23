@@ -522,14 +522,14 @@ export function getBlendedAtmosphere(x: number, z: number) {
 }
 
 const LOCATION_KINDS: Record<BiomeId, LocationDef['kind'][]> = {
-  redwood: ['arch', 'ruin', 'aqueduct'],
-  autumn: ['aqueduct', 'ruin', 'arch'],
-  highlands: ['aqueduct', 'arch', 'ruin'],
-  canyons: ['arch', 'spire', 'ruin'],
-  glacier: ['spire', 'arch', 'ruin'],
-  caldera: ['spire', 'arch', 'ruin'],
-  archipelago: ['shrine', 'arch', 'spire'],
-  karst: ['shrine', 'arch', 'spire'],
+  redwood: ['arch', 'ruin', 'aqueduct', 'henge'],
+  autumn: ['aqueduct', 'ruin', 'arch', 'pagoda'],
+  highlands: ['aqueduct', 'arch', 'ruin', 'observatory'],
+  canyons: ['arch', 'spire', 'ruin', 'monolith'],
+  glacier: ['spire', 'arch', 'ruin', 'observatory'],
+  caldera: ['spire', 'arch', 'ruin', 'monolith'],
+  archipelago: ['shrine', 'arch', 'spire', 'pagoda'],
+  karst: ['shrine', 'arch', 'spire', 'henge'],
 };
 
 const MACRO_CELL = 520;

@@ -3,9 +3,11 @@ import {
   DynamicTexture,
   Mesh,
   MeshBuilder,
+  Quaternion,
   Scene,
   StandardMaterial,
   TransformNode,
+  Vector3,
   VertexData,
 } from '@babylonjs/core';
 import type { StaticColliderSpec } from './joltWorld';
@@ -380,6 +382,162 @@ export function buildLandmarkMesh(scene: Scene, loc: LocationDef, yaw: number): 
     tip.position.set(0, h - 10, 0);
     tip.material = glowMat;
     tip.parent = root;
+  } else if (loc.kind === 'pagoda') {
+    // Fantasy tiered pagoda: square bodies with flared pyramid eaves + glowing finial
+    let py = -2;
+    const tiers = 4;
+    const baseW = 17;
+    for (let t = 0; t < tiers; t++) {
+      const bodyW = baseW - t * 3.4;
+      const bodyH = 10.5 - t * 1.1;
+      const body = MeshBuilder.CreateBox(`pg_body_${t}`, { width: bodyW, height: bodyH, depth: bodyW }, scene);
+      body.position.set(0, py + bodyH / 2, 0);
+      body.material = t % 2 === 0 ? stoneMat : accentMat;
+      body.parent = root;
+      py += bodyH;
+
+      const roof = MeshBuilder.CreateCylinder(
+        `pg_roof_${t}`,
+        { diameterTop: bodyW * 0.34, diameterBottom: bodyW * 1.62, height: 5.2, tessellation: 4 },
+        scene,
+      );
+      roof.rotation.y = Math.PI / 4;
+      roof.position.set(0, py + 2.1, 0);
+      roof.material = accentMat;
+      roof.parent = root;
+      py += 3.6;
+    }
+    addLocalBoxCollider('pg', 0, py * 0.4, 0, baseW * 0.5, py * 0.55, baseW * 0.5);
+
+    const finial = MeshBuilder.CreateSphere('pg_finial', { diameter: 3.4, segments: 10 }, scene);
+    finial.position.set(0, py + 2.6, 0);
+    finial.material = glowMat;
+    finial.parent = root;
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
+      const lantern = MeshBuilder.CreateSphere(`pg_lantern_${i}`, { diameter: 2.1, segments: 8 }, scene);
+      lantern.position.set(Math.cos(a) * (baseW * 0.72), 8.5, Math.sin(a) * (baseW * 0.72));
+      lantern.material = glowMat;
+      lantern.parent = root;
+    }
+  } else if (loc.kind === 'henge') {
+    // Ring of rune-carved standing stones with lintels and a heart crystal
+    const count = 7;
+    const ringR = 23;
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2;
+      const sx = Math.cos(a) * ringR;
+      const sz = Math.sin(a) * ringR;
+      const h = 13.5;
+      const stone = MeshBuilder.CreateBox(`hg_${i}`, { width: 7.4, height: h, depth: 4.6 }, scene);
+      stone.position.set(sx, h / 2 - 2.4, sz);
+      stone.rotation.y = -a + ((i * 53) % 7) * 0.03 - 0.09;
+      stone.rotation.z = ((i * 37) % 5) * 0.02 - 0.04;
+      stone.material = i % 2 === 0 ? stoneMat : accentMat;
+      stone.parent = root;
+      addLocalBoxCollider(`hg${i}`, sx, h / 2 - 2.4, sz, 3.7, h / 2, 2.4);
+
+      if (i % 2 === 0) {
+        // lintel to the next stone in the ring
+        const am = ((i + 0.5) / count) * Math.PI * 2;
+        const chord = 2 * ringR * Math.sin(Math.PI / count);
+        const lintel = MeshBuilder.CreateBox(`hg_lintel_${i}`, { width: chord + 3.5, height: 3.1, depth: 4.4 }, scene);
+        lintel.position.set(Math.cos(am) * ringR * Math.cos(Math.PI / count), h - 3.4, Math.sin(am) * ringR * Math.cos(Math.PI / count));
+        lintel.rotation.y = -(am + Math.PI / 2);
+        lintel.material = stoneMat;
+        lintel.parent = root;
+      }
+    }
+    const altar = MeshBuilder.CreateBox('hg_altar', { width: 9, height: 3.4, depth: 6.4 }, scene);
+    altar.position.set(0, -0.7, 0);
+    altar.material = accentMat;
+    altar.parent = root;
+
+    const heart = MeshBuilder.CreateSphere('hg_heart', { diameter: 3.6, segments: 12 }, scene);
+    heart.position.set(0, 5.4, 0);
+    heart.material = glowMat;
+    heart.parent = root;
+  } else if (loc.kind === 'observatory') {
+    // Domed observatory: stone drum + hemisphere dome + telescope piercing the sky
+    const drum = MeshBuilder.CreateCylinder(
+      'ob_drum',
+      { diameterTop: 27, diameterBottom: 31, height: 15, tessellation: 18 },
+      scene,
+    );
+    drum.position.set(0, 5.5, 0);
+    drum.material = stoneMat;
+    drum.parent = root;
+    addLocalBoxCollider('ob', 0, 5.5, 0, 14, 9.5, 14);
+
+    const dome = MeshBuilder.CreateSphere('ob_dome', { diameter: 27, segments: 18, slice: 0.5 }, scene);
+    dome.position.set(0, 13, 0);
+    dome.material = accentMat;
+    dome.parent = root;
+
+    const rim = MeshBuilder.CreateTorus('ob_rim', { diameter: 27.6, thickness: 1.4, tessellation: 32 }, scene);
+    rim.position.set(0, 13, 0);
+    rim.material = stoneMat;
+    rim.parent = root;
+
+    const tube = MeshBuilder.CreateCylinder(
+      'ob_tube',
+      { diameterTop: 3.2, diameterBottom: 4.6, height: 18, tessellation: 10 },
+      scene,
+    );
+    tube.rotation.x = 0.82;
+    tube.position.set(0, 19.5, 4.6);
+    tube.material = stoneMat;
+    tube.parent = root;
+
+    const lens = MeshBuilder.CreateSphere('ob_lens', { diameter: 3.4, segments: 10 }, scene);
+    lens.position.set(0, 25.6, 11.4);
+    lens.material = glowMat;
+    lens.parent = root;
+
+    const door = MeshBuilder.CreateBox('ob_door', { width: 5.4, height: 8.6, depth: 1.6 }, scene);
+    door.position.set(0, 3.4, 15.2);
+    door.material = glowMat;
+    door.parent = root;
+  } else if (loc.kind === 'monolith') {
+    // Fantasy rune monoliths: great tilted slabs with glowing seams and floating shards
+    const slabs = [
+      { x: 0, z: 0, w: 11, h: 48, d: 5.5, ry: 0.32, rz: 0.07 },
+      { x: -15, z: 9, w: 7.5, h: 31, d: 4.4, ry: -0.48, rz: -0.12 },
+      { x: 13, z: -11, w: 6.4, h: 25, d: 3.8, ry: 0.94, rz: 0.14 },
+    ];
+    for (let i = 0; i < slabs.length; i++) {
+      const s = slabs[i];
+      const slab = MeshBuilder.CreateBox(`mn_slab_${i}`, { width: s.w, height: s.h, depth: s.d }, scene);
+      slab.position.set(s.x, s.h / 2 - 3.2, s.z);
+      slab.rotation.set(0, s.ry, s.rz);
+      slab.material = i === 0 ? stoneMat : accentMat;
+      slab.parent = root;
+      addLocalBoxCollider(`mn${i}`, s.x, s.h / 2 - 3.2, s.z, s.w * 0.62, s.h / 2, s.d * 0.62 + s.w * 0.28);
+
+      // Glowing rune seam running up the slab face
+      const rune = MeshBuilder.CreateBox(`mn_rune_${i}`, { width: 1.5, height: s.h * 0.66, depth: 0.5 }, scene);
+      rune.position.set(0, s.h * 0.06, s.d / 2 + 0.25);
+      rune.material = glowMat;
+      rune.parent = slab;
+
+      if (i === 0) {
+        // Levitating cap fragment + orbiting shards above the tallest slab
+        const cap = MeshBuilder.CreateBox('mn_cap', { width: 9.5, height: 3.4, depth: 5 }, scene);
+        cap.position.set(0.8, s.h - 0.6, -0.4);
+        cap.rotation.set(0.16, 0.5, 0.1);
+        cap.material = accentMat;
+        cap.parent = root;
+
+        for (let k = 0; k < 3; k++) {
+          const shard = MeshBuilder.CreateBox(`mn_shard_${k}`, { width: 1.9, height: 3.6, depth: 1.2 }, scene);
+          const a = (k / 3) * Math.PI * 2;
+          shard.position.set(Math.cos(a) * 7.5, s.h + 5 + k * 2.4, Math.sin(a) * 7.5);
+          shard.rotation.set(0.4 + k * 0.5, a, 0.3 - k * 0.25);
+          shard.material = k === 1 ? glowMat : accentMat;
+          shard.parent = root;
+        }
+      }
+    }
   } else {
     const tower = MeshBuilder.CreateCylinder(
       'tower',
@@ -1011,6 +1169,265 @@ export function buildTreeTemplate(scene: Scene, biome: BiomeId, name: string): T
     foliage.isPickable = false;
   }
 
+  return { trunk, foliage };
+}
+
+// ==================== SPACE-COLONIZATION GROWN BLOSSOM TREES ====================
+// Classic space colonization: attractor points fill the crown ellipsoid, branch
+// nodes grow toward their nearest influencing attractor until every attractor is
+// consumed. The result is an organic, naturally forking skeleton — then a puff
+// of blossom foliage is grown on every free branch tip.
+
+interface SpaceNode {
+  pos: Vector3;
+  parent: number;
+}
+
+interface SkeletonOpts {
+  trunkHeight: number;
+  crownRadius: number;
+  crownHeight: number;
+  attractors: number;
+  influenceRadius: number;
+  killRadius: number;
+  step: number;
+  maxNodes: number;
+  maxIter: number;
+}
+
+function growSpaceColonizedSkeleton(rand: () => number, opts: SkeletonOpts): SpaceNode[] {
+  const { trunkHeight, crownRadius, crownHeight } = opts;
+
+  // Attractors fill an ellipsoid crown floating above the trunk
+  const attractors: Vector3[] = [];
+  for (let i = 0; i < opts.attractors; i++) {
+    let x = 0;
+    let y = 0;
+    let z = 0;
+    do {
+      x = rand() * 2 - 1;
+      y = rand() * 2 - 1;
+      z = rand() * 2 - 1;
+    } while (x * x + y * y + z * z > 1);
+    attractors.push(
+      new Vector3(x * crownRadius, trunkHeight + (y * 0.5 + 0.42) * crownHeight, z * crownRadius),
+    );
+  }
+
+  // Seed with a slightly wandering trunk chain so growth starts from real height
+  const nodes: SpaceNode[] = [{ pos: new Vector3(0, -0.9, 0), parent: -1 }];
+  const trunkSteps = Math.max(3, Math.round(trunkHeight / (opts.step * 1.35)));
+  for (let i = 1; i <= trunkSteps; i++) {
+    const t = i / trunkSteps;
+    nodes.push({
+      pos: new Vector3((rand() - 0.5) * 0.42 * (1 - t * 0.5), -0.9 + trunkHeight * t, (rand() - 0.5) * 0.42 * (1 - t * 0.5)),
+      parent: i - 1,
+    });
+  }
+
+  const consumed = new Array<boolean>(attractors.length).fill(false);
+  const pull = new Map<number, Vector3>();
+  const scratch = new Vector3();
+
+  for (let iter = 0; iter < opts.maxIter; iter++) {
+    pull.clear();
+    let remaining = 0;
+
+    for (let a = 0; a < attractors.length; a++) {
+      if (consumed[a]) continue;
+      remaining++;
+      const target = attractors[a];
+
+      // Nearest node inside the influence radius steers toward this attractor
+      let best = -1;
+      let bestD = opts.influenceRadius * opts.influenceRadius;
+      for (let n = 0; n < nodes.length; n++) {
+        const p = nodes[n].pos;
+        const dx = target.x - p.x;
+        const dy = target.y - p.y;
+        const dz = target.z - p.z;
+        const d = dx * dx + dy * dy + dz * dz;
+        if (d < bestD) {
+          bestD = d;
+          best = n;
+        }
+      }
+      if (best < 0) continue;
+      if (bestD < opts.killRadius * opts.killRadius) {
+        consumed[a] = true;
+        continue;
+      }
+
+      scratch.copyFrom(target).subtractInPlace(nodes[best].pos).normalize();
+      let acc = pull.get(best);
+      if (!acc) {
+        acc = new Vector3();
+        pull.set(best, acc);
+      }
+      acc.addInPlace(scratch);
+    }
+
+    if (remaining === 0 || pull.size === 0) break;
+
+    // One growth step per influenced node
+    pull.forEach((dir, ni) => {
+      if (nodes.length >= opts.maxNodes) return;
+      dir.normalize();
+      dir.x += (rand() - 0.5) * 0.34;
+      dir.y += (rand() - 0.5) * 0.18 + 0.07;
+      dir.z += (rand() - 0.5) * 0.34;
+      dir.normalize();
+      const node = nodes[ni];
+      nodes.push({ pos: node.pos.add(dir.scale(opts.step)), parent: ni });
+    });
+  }
+
+  return nodes;
+}
+
+const BLOSSOM_PALETTES: Record<BiomeId, [string, string, string]> = {
+  redwood: ['#7a3050', '#e07a9a', '#ffd9e6'],
+  autumn: ['#8a4030', '#e89a6a', '#ffe0c8'],
+  highlands: ['#6a4a7a', '#c79ad8', '#f0e0ff'],
+  canyons: ['#8a4a30', '#e8a86a', '#ffe8d0'],
+  glacier: ['#5a7a9a', '#c0dcf0', '#ffffff'],
+  caldera: ['#7a2030', '#e86a5a', '#ffd0c0'],
+  archipelago: ['#864058', '#cb7895', '#f0bfd0'],
+  karst: ['#4a6a4a', '#90c890', '#e0ffe0'],
+};
+
+const BLOSSOM_BARK: Record<BiomeId, [string, string]> = {
+  redwood: ['#2e1810', '#5b3120'],
+  autumn: ['#2d2017', '#503727'],
+  highlands: ['#2d2017', '#503727'],
+  canyons: ['#4a2a18', '#7a4a2c'],
+  glacier: ['#292629', '#484346'],
+  caldera: ['#171316', '#332b30'],
+  archipelago: ['#34231e', '#593d33'],
+  karst: ['#24462a', '#4a7040'],
+};
+
+export function buildBlossomTreeTemplate(scene: Scene, biome: BiomeId, name: string): TreeTemplate {
+  const rand = seededRand(
+    (biome.charCodeAt(0) * 7919 + biome.charCodeAt(biome.length - 1) * 104729) % 2147483647,
+  );
+  const big = biome === 'redwood';
+  const skeleton = growSpaceColonizedSkeleton(rand, {
+    trunkHeight: big ? 15 : 7.5 + rand() * 3,
+    crownRadius: big ? 8.5 : 5.6 + rand() * 1.8,
+    crownHeight: big ? 9 : 5.4 + rand() * 1.6,
+    attractors: big ? 130 : 96,
+    influenceRadius: 7.5,
+    killRadius: 2.1,
+    step: big ? 1.6 : 1.25,
+    maxNodes: 210,
+    maxIter: 64,
+  });
+
+  // Branch thickness from subtree size: trunk thick, twigs delicate
+  const weight = new Array<number>(skeleton.length).fill(1);
+  for (let i = skeleton.length - 1; i > 0; i--) weight[skeleton[i].parent] += weight[i];
+  const total = weight[0];
+  const radiusOf = (i: number): number => 0.055 + 0.52 * Math.sqrt(weight[i] / total);
+
+  const trunkParts: Mesh[] = [];
+  const leafParts: Mesh[] = [];
+  const up = Vector3.Up();
+  const [bark0, bark1] = BLOSSOM_BARK[biome];
+  const [bloom0, bloom1, bloom2] = BLOSSOM_PALETTES[biome];
+
+  for (let i = 1; i < skeleton.length; i++) {
+    const a = skeleton[skeleton[i].parent].pos;
+    const b = skeleton[i].pos;
+    const d = b.subtract(a);
+    const len = d.length();
+    if (len < 1e-4) continue;
+    const rA = radiusOf(skeleton[i].parent);
+    const rB = radiusOf(i);
+    const seg = MeshBuilder.CreateCylinder(
+      `${name}_sg_${i}`,
+      { diameterTop: rB * 2, diameterBottom: rA * 2, height: len, tessellation: 5 },
+      scene,
+    );
+    seg.position.copyFrom(a.add(d.scale(0.5)));
+    const nrm = d.scale(1 / len);
+    const axis = Vector3.Cross(up, nrm);
+    const angle = Math.acos(Math.max(-1, Math.min(1, Vector3.Dot(up, nrm))));
+    if (axis.lengthSquared() > 1e-8) {
+      seg.rotationQuaternion = Quaternion.RotationAxis(axis.normalize(), angle);
+    } else if (nrm.y < 0) {
+      seg.rotationQuaternion = Quaternion.RotationAxis(Vector3.Right(), Math.PI);
+    }
+    paintVertexColors(seg, bark0, bark1, 0.16);
+    trunkParts.push(seg);
+  }
+
+  // Blossom puffs on every free branch tip (capped for merge budget)
+  const hasChild = new Array<boolean>(skeleton.length).fill(false);
+  for (let i = 0; i < skeleton.length; i++) {
+    if (skeleton[i].parent >= 0) hasChild[skeleton[i].parent] = true;
+  }
+  const tips: number[] = [];
+  for (let i = 0; i < skeleton.length; i++) {
+    if (!hasChild[i] && skeleton[i].parent >= 0) tips.push(i);
+  }
+  const tipStep = Math.max(1, Math.ceil(tips.length / 42));
+  for (let t = 0; t < tips.length; t += tipStep) {
+    const p = skeleton[tips[t]].pos;
+    const r = 1.5 + rand() * 1.1;
+    leafParts.push(
+      createOrganicLeafCluster(
+        scene,
+        `${name}_bl_${t}`,
+        p.x,
+        p.y + r * 0.25,
+        p.z,
+        r,
+        r * 0.66,
+        r,
+        rand() * 12,
+        bloom0,
+        bloom1,
+        bloom2,
+        2,
+      ),
+    );
+  }
+  // A few interior puffs so the crown reads as full from every angle
+  for (let i = 6; i < skeleton.length && leafParts.length < 58; i += 3) {
+    if (hasChild[i] && rand() < 0.4) {
+      const p = skeleton[i].pos;
+      const r = 1.05 + rand() * 0.75;
+      leafParts.push(
+        createOrganicLeafCluster(
+          scene,
+          `${name}_in_${i}`,
+          p.x,
+          p.y,
+          p.z,
+          r,
+          r * 0.6,
+          r,
+          rand() * 12,
+          bloom0,
+          bloom1,
+          bloom2,
+          1,
+        ),
+      );
+    }
+  }
+
+  const trunk = trunkParts.length > 0 ? Mesh.MergeMeshes(trunkParts, true, true, undefined, false, false) : null;
+  if (trunk) {
+    trunk.name = `${name}_trunk`;
+    trunk.isPickable = false;
+  }
+  const foliage = leafParts.length > 0 ? Mesh.MergeMeshes(leafParts, true, true, undefined, false, false) : null;
+  if (foliage) {
+    foliage.name = `${name}_foliage`;
+    foliage.isPickable = false;
+  }
   return { trunk, foliage };
 }
 

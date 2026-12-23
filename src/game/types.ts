@@ -47,7 +47,7 @@ export interface LocationDef {
   x: number;
   y: number;
   z: number;
-  kind: 'arch' | 'spire' | 'aqueduct' | 'shrine' | 'ruin';
+  kind: 'arch' | 'spire' | 'aqueduct' | 'shrine' | 'ruin' | 'pagoda' | 'henge' | 'observatory' | 'monolith';
 }
 
 export interface HudSnapshot {

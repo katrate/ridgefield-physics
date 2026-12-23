@@ -65,6 +65,7 @@ import type {
 import { WING_PROFILES } from './types';
 import {
   type BotanicalTextures,
+  buildBlossomTreeTemplate,
   buildBoulderMesh,
   buildFernMesh,
   buildGliderRig,
@@ -273,6 +274,7 @@ export class CloudlineEngine {
     { root: TransformNode; loc: LocationDef; prefix: string; colliders: import('./joltWorld').StaticColliderSpec[] }
   >();
   private treeTemplates = new Map<BiomeId, TreeTemplate>();
+  private blossomTemplates = new Map<BiomeId, TreeTemplate>();
   private boulderTemplates = new Map<BiomeId, Mesh>();
   private fernTemplate: Mesh;
 
@@ -921,6 +923,25 @@ export class CloudlineEngine {
     return tpl;
   }
 
+  // Space-colonization grown blossom tree — a subset of forest slots grow one
+  // of these instead of the biome's standard tree for variety.
+  private getBlossomTemplate(biome: BiomeId): TreeTemplate {
+    let tpl = this.blossomTemplates.get(biome);
+    if (!tpl) {
+      tpl = buildBlossomTreeTemplate(this.scene, biome, `tpl_bloom_${biome}`);
+      if (tpl.trunk) {
+        tpl.trunk.material = this.barkMat;
+        tpl.trunk.setEnabled(false);
+      }
+      if (tpl.foliage) {
+        tpl.foliage.material = this.blossomMat;
+        tpl.foliage.setEnabled(false);
+      }
+      this.blossomTemplates.set(biome, tpl);
+    }
+    return tpl;
+  }
+
   private getBoulderTemplate(biome: BiomeId): Mesh {
     let b = this.boulderTemplates.get(biome);
     if (!b) {
@@ -955,7 +976,10 @@ export class CloudlineEngine {
       const keepProb = Math.min(0.98, cluster * density * 0.82);
       if (hash2(wx * 0.13 + i, wz * 0.17 - i) > keepProb) continue;
 
-      const tpl = this.getTreeTemplate(s.biome);
+      // ~1 in 4 forest trees is a space-colonization blossom tree
+      const tpl = hash2(wx * 0.41 + 7.3, wz * 0.37 - 2.1) < 0.26
+        ? this.getBlossomTemplate(s.biome)
+        : this.getTreeTemplate(s.biome);
       const sizeRoll = hash2(wx, wz);
       const sc = s.biome === 'redwood'
         ? 0.92 + sizeRoll * 0.95
@@ -1852,6 +1876,10 @@ export class CloudlineEngine {
 
     this.clearTrails();
     for (const tpl of this.treeTemplates.values()) {
+      tpl.trunk?.dispose();
+      tpl.foliage?.dispose();
+    }
+    for (const tpl of this.blossomTemplates.values()) {
       tpl.trunk?.dispose();
       tpl.foliage?.dispose();
     }
