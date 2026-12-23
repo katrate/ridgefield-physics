@@ -75,15 +75,19 @@ function KeyCap({ children }: { children: ReactNode }) {
   );
 }
 
-export function ControlsPanel({ touch }: { touch: boolean }) {
+export function ControlsPanel({ touch, compact = false }: { touch: boolean; compact?: boolean }) {
   const groups = touch ? TOUCH_GROUPS : DESKTOP_GROUPS;
 
   return (
     <section
       aria-label="Controls"
-      className="w-full rounded-xl border border-white/15 bg-slate-950/55 p-3 backdrop-blur-md md:w-auto md:max-w-3xl md:p-4"
+      className={`rounded-xl border border-white/15 bg-slate-950/55 backdrop-blur-md ${
+        // Compact = short viewport (phone landscape): fill the remaining row
+        // space and shrink instead of wrapping onto a second line.
+        compact ? 'min-w-0 flex-1 p-2.5' : 'w-full p-3 md:w-auto md:max-w-3xl md:p-4'
+      }`}
     >
-      <div className="mb-3 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+      <div className={`flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 ${compact ? 'mb-2' : 'mb-3'}`}>
         <h2 className="text-[10px] font-semibold tracking-[0.28em] text-amber-200/90 uppercase">
           Controls
         </h2>
@@ -94,7 +98,11 @@ export function ControlsPanel({ touch }: { touch: boolean }) {
         )}
       </div>
 
-      <div className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
+      <div
+        className={`grid gap-x-4 gap-y-2 ${
+          compact ? 'grid-cols-2 lg:grid-cols-3' : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3'
+        }`}
+      >
         {groups.map((group) => (
           <div key={group.label} className="min-w-0">
             <div className="mb-1.5 text-[10px] font-medium tracking-widest text-white/45 uppercase">

@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useCallback, useRef, useState } from 'react';
 import {
   Camera,
   Compass,
   Pause,
   Play,
   RotateCcw,
+  RotateCw,
   Volume2,
   VolumeX,
   Wind,
@@ -60,6 +61,12 @@ export default function App() {
   const touchOriginRef = useRef<{ x: number; y: number } | null>(null);
   const touchIdRef = useRef<number | null>(null);
 
+  // Coarse-pointer devices (phones/tablets) get touch steering and ask for
+  // fullscreen + a landscape lock; laptops enter fullscreen when the pointer
+  // is captured instead.
+  const isTouchDevice =
+    typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -92,6 +99,70 @@ export default function App() {
       engineRef.current = null;
     };
   }, []);
+
+  // ------------------------------------------------------ screen presentation
+  // Phones render a tall portrait box that wastes most of the display and
+  // cramps the HUD, so a flight asks for fullscreen + a landscape lock.
+  // Laptops instead go fullscreen at the moment the pointer is captured.
+  // Neither API is universal (iOS Safari has no document fullscreen and no
+  // orientation lock), so every rejection is non-fatal and the rotate prompt
+  // shown during play covers whatever the browser refused.
+  const [shortView, setShortView] = useState(false);
+  const [portrait, setPortrait] = useState(false);
+  const enteredFullscreenRef = useRef(false);
+
+  useEffect(() => {
+    const height = window.matchMedia('(max-height: 560px)');
+    const orient = window.matchMedia('(orientation: portrait)');
+    const sync = () => {
+      setShortView(height.matches);
+      setPortrait(orient.matches);
+    };
+    sync();
+    height.addEventListener('change', sync);
+    orient.addEventListener('change', sync);
+    return () => {
+      height.removeEventListener('change', sync);
+      orient.removeEventListener('change', sync);
+    };
+  }, []);
+
+  const enterImmersive = useCallback(async (lockLandscape: boolean): Promise<void> => {
+    try {
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+        enteredFullscreenRef.current = true;
+      }
+    } catch {
+      return; // refused (no user gesture / unsupported) — keep playing windowed
+    }
+    if (!lockLandscape) return;
+    try {
+      // Requires fullscreen on Android Chrome; throws everywhere it is unsupported.
+      await screen.orientation.lock('landscape');
+    } catch {
+      // Nothing to do — the rotate prompt below tells the player instead.
+    }
+  }, []);
+
+  const exitImmersive = useCallback(() => {
+    if (!enteredFullscreenRef.current) return;
+    enteredFullscreenRef.current = false;
+    try {
+      screen.orientation.unlock();
+    } catch {
+      // Nothing was locked.
+    }
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => undefined);
+    }
+  }, []);
+
+  /** Start (or restart) a flight, entering the immersive presentation first. */
+  const startFlightImmersive = useCallback(() => {
+    if (isTouchDevice) void enterImmersive(true);
+    engineRef.current?.startFlight();
+  }, [enterImmersive, isTouchDevice]);
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (hud.mode !== 'playing' || touchIdRef.current !== null) return;
@@ -152,11 +223,11 @@ export default function App() {
     touchOriginRef.current = null;
     engineRef.current?.setTouchSteer(false, 0, 0);
     engineRef.current?.setTouchBoost(false);
-  }, [hud.mode]);
+    // Back at the menu → hand the whole screen (and the orientation) back.
+    if (hud.mode === 'title') exitImmersive();
+  }, [hud.mode, exitImmersive]);
 
   const selectedWing = WING_PROFILES.find((w) => w.id === hud.activeWing) ?? WING_PROFILES[0];
-  const isTouchDevice =
-    typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
 
   if (webglError) {
     return (
@@ -178,6 +249,12 @@ export default function App() {
     <div className="relative h-dvh w-screen overflow-hidden bg-[#182430]">
       <canvas
         ref={canvasRef}
+        onPointerDown={() => {
+          // Clicking the canvas is exactly the moment the engine captures the
+          // pointer, so that is when a laptop should take the whole screen.
+          // Fires before the engine's mousedown → fullscreen, then pointer lock.
+          if (hud.mode === 'playing') void enterImmersive(isTouchDevice);
+        }}
         className={`block h-full w-full outline-none ${hud.mode === 'playing' && hud.pointerLocked ? 'cursor-none' : 'cursor-crosshair'}`}
         aria-label="Cloudline 3D gliding terrain viewport"
       />
@@ -195,13 +272,25 @@ export default function App() {
 
       {/* ==================== TITLE SCREEN ==================== */}
       {hud.mode === 'title' && (
-        <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between bg-gradient-to-b from-slate-950/35 via-transparent to-slate-950/55 px-6 py-8 md:px-12 md:py-10">
+        <div
+          className={`pointer-events-none absolute inset-0 z-20 flex flex-col justify-between bg-gradient-to-b from-slate-950/35 via-transparent to-slate-950/55 ${
+            shortView ? 'gap-3 px-4 py-3' : 'gap-0 px-6 py-8 md:px-12 md:py-10'
+          }`}
+        >
           <div className="flex items-start justify-between gap-6">
             <div>
-              <h1 className="font-display text-5xl font-semibold tracking-tight text-white drop-shadow-[0_2px_18px_rgba(0,0,0,0.45)] md:text-7xl">
+              <h1
+                className={`font-display font-semibold tracking-tight text-white drop-shadow-[0_2px_18px_rgba(0,0,0,0.45)] ${
+                  shortView ? 'text-4xl' : 'text-5xl md:text-7xl'
+                }`}
+              >
                 Cloudline
               </h1>
-              <p className="mt-2 max-w-md text-sm font-medium text-white/85 drop-shadow-[0_1px_10px_rgba(0,0,0,0.5)] md:text-base">
+              <p
+                className={`max-w-md font-medium text-white/85 drop-shadow-[0_1px_10px_rgba(0,0,0,0.5)] ${
+                  shortView ? 'mt-1 text-xs' : 'mt-2 text-sm md:text-base'
+                }`}
+              >
                 Endless gliding across open wilderness
               </p>
             </div>
@@ -218,7 +307,11 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex flex-col items-start justify-between gap-6 md:flex-row md:flex-wrap md:items-end">
+          <div
+            className={`items-start justify-between md:flex-wrap md:items-end ${
+              shortView ? 'flex flex-row gap-4' : 'flex flex-col gap-6 md:flex-row'
+            }`}
+          >
             <div className="pointer-events-auto flex flex-col gap-3.5">
               <div className="flex flex-wrap items-center gap-1 rounded-xl border border-white/15 bg-slate-950/50 p-1 backdrop-blur-md">
                 {WING_PROFILES.map((wing) => {
@@ -247,7 +340,7 @@ export default function App() {
               <div>
                 <button
                   type="button"
-                  onClick={() => engineRef.current?.startFlight()}
+                  onClick={startFlightImmersive}
                   disabled={!engineReady}
                   className={`inline-flex h-12 items-center gap-2.5 rounded-xl px-8 text-sm font-semibold shadow-lg shadow-slate-950/30 transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200 whitespace-nowrap shrink-0 ${
                     engineReady
@@ -261,7 +354,7 @@ export default function App() {
               </div>
             </div>
 
-            <ControlsPanel touch={isTouchDevice} />
+            <ControlsPanel touch={isTouchDevice} compact={shortView} />
           </div>
         </div>
       )}
@@ -300,11 +393,26 @@ export default function App() {
             </div>
           )}
 
+          {/* Portrait fallback: shown only when the browser refused the
+              landscape lock (iOS Safari has no orientation API at all). */}
+          {hud.mode === 'playing' && isTouchDevice && portrait && (
+            <div
+              role="status"
+              className="fixed top-14 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-lg border border-white/25 bg-sky-950/70 px-3 py-1.5 text-[11px] font-medium text-white/90 backdrop-blur-md"
+            >
+              <RotateCw className="h-3.5 w-3.5 shrink-0" />
+              Rotate your device to landscape
+            </div>
+          )}
+
           {/* Discreet pointer lock prompt when flying unlocked on desktop */}
           {hud.mode === 'playing' && !hud.pointerLocked && (
             <button
               type="button"
-              onClick={() => engineRef.current?.requestMouseLock()}
+              onClick={() => {
+                void enterImmersive(false);
+                engineRef.current?.requestMouseLock();
+              }}
               className="pointer-events-auto fixed bottom-6 left-1/2 hidden -translate-x-1/2 rounded-lg border border-white/20 bg-slate-950/55 px-3.5 py-1.5 text-[11px] font-medium text-white/90 backdrop-blur-md transition hover:bg-slate-950/75 md:block"
             >
               Click to capture mouse · Esc to release
@@ -476,7 +584,7 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => engineRef.current?.startFlight()}
+                onClick={startFlightImmersive}
                 className="flex h-11 items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/5 text-sm font-medium text-white transition hover:bg-white/10"
               >
                 <RotateCcw className="h-4 w-4" />
@@ -506,7 +614,7 @@ export default function App() {
             <div className="mt-5 flex items-center gap-3">
               <button
                 type="button"
-                onClick={() => engineRef.current?.startFlight()}
+                onClick={startFlightImmersive}
                 className="flex h-11 flex-1 items-center justify-center gap-2 rounded-xl bg-amber-400 px-5 text-sm font-semibold text-slate-950 transition hover:bg-amber-300 whitespace-nowrap"
               >
                 <RotateCcw className="h-4 w-4" />
