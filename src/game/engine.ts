@@ -1,6 +1,8 @@
 import {
+  AbstractMesh,
   Color3,
   Color4,
+  DefaultRenderingPipeline,
   DirectionalLight,
   DynamicTexture,
   Engine,
@@ -11,10 +13,13 @@ import {
   MeshBuilder,
   ParticleSystem,
   Quaternion,
+  RenderTargetTexture,
   Scene,
   ShaderMaterial,
+  ShadowGenerator,
   StandardMaterial,
   TransformNode,
+  Vector2,
   Vector3,
   VertexBuffer,
   VertexData,
@@ -22,11 +27,13 @@ import {
 import { DynamicTerrain } from './dynamicTerrain';
 import { FlightAudio } from './audio';
 import {
+  bindShadowUniforms,
   createCloudMaterial,
   createFoliageMaterial,
   createSkyMaterial,
   createTerrainMaterial,
   createWaterMaterial,
+  updateShadowUniforms,
 } from './shaders';
 import {
   BIOMES,
@@ -349,6 +356,16 @@ export class CloudlineEngine {
   private scratchGroundTint = new Color3();
   private lastParticleBiome: string | null = null;
 
+  // Soft directional shadow mapping (custom 9-tap PCF sampled inside our ShaderMaterials)
+  private shadowGen: ShadowGenerator | null = null;
+  private shadowMapSize = 2048;
+  private readonly shadowDepthValues = new Vector2(1, 2);
+  private shadowPacked = 0;
+  private shadowPackedResolved = false;
+
+  // HDR post pipeline: bloom + FXAA + grain + sharpen on top of the scene's ACES tonemapping
+  private postPipeline: DefaultRenderingPipeline | null = null;
+
   // Event handler refs
   private boundResize: () => void;
   private boundKeyDown: (e: KeyboardEvent) => void;
@@ -359,6 +376,11 @@ export class CloudlineEngine {
     this.canvas = canvas;
     this.onHud = onHud;
     this.activeWing = loadSelectedWing();
+
+    // Dev-only introspection handle (tree-shaken out of production builds)
+    if (import.meta.env.DEV) {
+      (window as unknown as { __cloudline?: CloudlineEngine }).__cloudline = this;
+    }
 
     // Pick a genuine random spawn location and scenic time of day on load
     const initialSpawn = findRandomSpawn();
@@ -404,6 +426,37 @@ export class CloudlineEngine {
     this.sun.diffuse = this.curSun.clone();
     this.sun.specular = new Color3(0.85, 0.78, 0.66);
 
+    // --- Soft directional shadow mapping -------------------------------------
+    // The depth target is sampled by hand inside our terrain/foliage ShaderMaterials
+    // (9-tap Poisson PCF), so the generator keeps a plain color depth encoding:
+    // no hardware PCF compare, no ESM encoding.
+    const coarsePointer =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
+    this.shadowMapSize = coarsePointer ? 1024 : 2048;
+    this.shadowGen = new ShadowGenerator(this.shadowMapSize, this.sun);
+    this.shadowGen.usePercentageCloserFiltering = false;
+    this.shadowGen.useContactHardeningShadow = false;
+    this.shadowGen.usePoissonSampling = false;
+    this.shadowGen.useExponentialShadowMap = false;
+    this.shadowGen.bias = 0.0006;
+    const shadowMap = this.shadowGen.getShadowMap();
+    if (shadowMap) {
+      shadowMap.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYFRAME;
+    }
+    // Fixed ortho frustum that follows the player (see updateAtmosphere): stable
+    // texel density, no shimmer while prop cells stream in and out.
+    this.sun.autoUpdateExtends = false;
+    this.sun.orthoLeft = -560;
+    this.sun.orthoRight = 560;
+    this.sun.orthoTop = 560;
+    this.sun.orthoBottom = -560;
+    // Fixed depth range around the player instead of the camera's full 0.6..3200
+    // span — better depth precision means a much smaller shadow bias.
+    this.sun.shadowMinZ = 1;
+    this.sun.shadowMaxZ = 1600;
+
     this.scene.imageProcessingConfiguration.toneMappingEnabled = true;
     this.scene.imageProcessingConfiguration.toneMappingType = ImageProcessingConfiguration.TONEMAPPING_ACES;
     this.scene.imageProcessingConfiguration.contrast = 1.1;
@@ -413,7 +466,21 @@ export class CloudlineEngine {
     this.scene.imageProcessingConfiguration.vignetteStretch = 0.5;
     this.scene.imageProcessingConfiguration.vignetteColor = new Color4(0.04, 0.06, 0.1, 0);
 
-    // ACES Filmic tone mapping + vignette run inline without extra full-screen bloom render passes
+    // ACES Filmic tone mapping + vignette run through the scene's image processing
+    // configuration; the pipeline below adds bloom, FXAA, film grain & sharpening
+    // on top (HDR half-float buffers so emissive/sun highlights actually bloom).
+    this.postPipeline = new DefaultRenderingPipeline('cloudlinePost', true, this.scene, [this.camera]);
+    this.postPipeline.fxaaEnabled = true;
+    this.postPipeline.bloomEnabled = true;
+    this.postPipeline.bloomThreshold = 0.85;
+    this.postPipeline.bloomWeight = 0.5;
+    this.postPipeline.bloomKernel = 64;
+    this.postPipeline.bloomScale = 0.4;
+    this.postPipeline.grainEnabled = true;
+    this.postPipeline.grain.intensity = 4.5;
+    this.postPipeline.grain.animated = false;
+    this.postPipeline.sharpenEnabled = true;
+    this.postPipeline.sharpen.edgeAmount = 0.18;
 
     this.skyDome = MeshBuilder.CreateSphere(
       'skyDome',
@@ -489,6 +556,25 @@ export class CloudlineEngine {
       this.fernMat,
     ];
 
+    // Bind the soft-shadow uniform block to every material that receives shadows
+    if (this.shadowGen) {
+      const sm = this.shadowGen.getShadowMap();
+      if (sm) {
+        const state = {
+          map: sm,
+          matrix: this.shadowGen.getTransformMatrix(),
+          depthValues: this.shadowDepthValues,
+          bias: this.shadowGen.bias,
+          texel: 1 / this.shadowMapSize,
+          packed: false,
+          strength: 1,
+        };
+        for (const mat of [this.terrainMat, ...this.naturalMats]) {
+          bindShadowUniforms(mat, state);
+        }
+      }
+    }
+
     this.fernTemplate = buildFernMesh(this.scene, 'tpl_fern');
     this.fernTemplate.material = this.fernMat;
     this.fernTemplate.setEnabled(false);
@@ -513,6 +599,10 @@ export class CloudlineEngine {
     this.initDynamicTerrain();
 
     this.gliderRig = buildGliderRig(this.scene, this.getWingProfile());
+    // The glider casts its own shadow on the terrain below (StandardMaterial path)
+    for (const m of this.gliderRig.root.getChildMeshes()) {
+      this.addShadowCaster(m);
+    }
 
     const debrisMat = new StandardMaterial('debrisMat', this.scene);
     debrisMat.diffuseColor = new Color3(0.68, 0.46, 0.28);
@@ -754,6 +844,21 @@ export class CloudlineEngine {
     this.terrainNormalsDirty = false;
   }
 
+  private addShadowCaster(mesh: AbstractMesh): void {
+    const rl = this.shadowGen?.getShadowMap()?.renderList;
+    if (!rl) return;
+    if (rl.indexOf(mesh) === -1) rl.push(mesh);
+  }
+
+  private removeShadowCasters(root: TransformNode): void {
+    const rl = this.shadowGen?.getShadowMap()?.renderList;
+    if (!rl) return;
+    for (const m of root.getChildMeshes()) {
+      const i = rl.indexOf(m);
+      if (i >= 0) rl.splice(i, 1);
+    }
+  }
+
   private updateStreamedWorld(px: number, pz: number, maxNewPerFrame = 1): number {
     const [ccx, ccz] = getCellCoordsForWorld(px, pz, PROP_CELL_SIZE);
     const keep = new Set<string>();
@@ -778,6 +883,7 @@ export class CloudlineEngine {
         // Disposing with disposeMaterialAndTextures=true would destroy those shared
         // materials and the bark DynamicTexture for the whole world, so only the
         // instance nodes are disposed here.
+        this.removeShadowCasters(cell.root);
         cell.root.dispose(false, false);
         this.streamedCells.delete(key);
       }
@@ -867,6 +973,7 @@ export class CloudlineEngine {
         ti.rotation.set(rxRot, ryRot, rzRot);
         ti.parent = root;
         ti.isPickable = false;
+        this.addShadowCaster(ti);
       }
       if (tpl.foliage) {
         const fi = tpl.foliage.createInstance(`fl_${key}_${i}`);
@@ -875,6 +982,7 @@ export class CloudlineEngine {
         fi.rotation.set(rxRot, ryRot, rzRot);
         fi.parent = root;
         fi.isPickable = false;
+        this.addShadowCaster(fi);
       }
 
       if ((s.biome === 'redwood' || s.biome === 'highlands' || s.biome === 'karst' || s.biome === 'autumn') && i % 5 === 0) {
@@ -885,6 +993,7 @@ export class CloudlineEngine {
         fern.rotation.y = hash2(i * 7, cz) * Math.PI * 2;
         fern.parent = root;
         fern.isPickable = false;
+        this.addShadowCaster(fern);
       }
     }
 
@@ -910,6 +1019,7 @@ export class CloudlineEngine {
       );
       inst.parent = root;
       inst.isPickable = false;
+      this.addShadowCaster(inst);
     }
 
     // 3. Delicate airy spiraling wind thermals
@@ -973,6 +1083,12 @@ export class CloudlineEngine {
         builtCount++;
         const yaw = hash2(loc.x * 0.013, loc.z * 0.017) * Math.PI;
         const built = buildLandmarkMesh(this.scene, loc, yaw);
+        for (const m of built.root.getChildMeshes()) {
+          // Landmarks use StandardMaterial, so Babylon's native shadow path both
+          // casts and receives once receiveShadows is on.
+          m.receiveShadows = true;
+          this.addShadowCaster(m);
+        }
         this.landmarkCells.set(loc.id, {
           root: built.root,
           loc,
@@ -993,6 +1109,7 @@ export class CloudlineEngine {
 
     for (const [id, entry] of this.landmarkCells.entries()) {
       if (!keep.has(id)) {
+        this.removeShadowCasters(entry.root);
         entry.root.dispose(false, true);
         this.joltWorld.removeStaticCollidersByPrefix(entry.prefix);
         this.landmarkCells.delete(id);
@@ -1148,12 +1265,16 @@ export class CloudlineEngine {
     this.activeWing = id;
     saveSelectedWing(id);
     const oldRig = this.gliderRig;
+    this.removeShadowCasters(oldRig.root);
     this.gliderRig = buildGliderRig(this.scene, this.getWingProfile());
     this.gliderRig.root.position.copyFrom(oldRig.root.position);
     if (oldRig.root.rotationQuaternion) {
       this.gliderRig.root.rotationQuaternion = oldRig.root.rotationQuaternion.clone();
     }
     oldRig.dispose();
+    for (const m of this.gliderRig.root.getChildMeshes()) {
+      this.addShadowCaster(m);
+    }
     this.emitHud();
   }
 
@@ -1549,6 +1670,38 @@ export class CloudlineEngine {
     this.hemi.diffuse.copyFrom(this.curAmbient);
     this.hemi.intensity = 0.86 - this.curNightAmount * 0.34;
 
+    // Keep the shadow frustum centred on the player and refresh the PCF uniforms.
+    // (getViewMatrix follows sun.direction; position only anchors the ortho box.)
+    if (this.shadowGen) {
+      const back = 560;
+      this.sun.position.set(
+        this.pos.x - this.sun.direction.x * back,
+        this.pos.y - this.sun.direction.y * back,
+        this.pos.z - this.sun.direction.z * back,
+      );
+      const sm = this.shadowGen.getShadowMap();
+      if (sm) {
+        if (!this.shadowPackedResolved) {
+          const internalTex = (sm as unknown as { _texture?: { type?: number } })._texture;
+          if (internalTex && typeof internalTex.type === 'number') {
+            // TEXTURETYPE_UNSIGNED_BYTE (0) means the depth is RGBA-packed in the map
+            this.shadowPacked = internalTex.type === 0 ? 1 : 0;
+            this.shadowPackedResolved = true;
+          }
+        }
+        const minZ = this.sun.getDepthMinZ(this.camera);
+        this.shadowDepthValues.set(minZ, minZ + this.sun.getDepthMaxZ(this.camera));
+        const strength = 1 - this.curNightAmount * 0.88;
+        const matrix = this.shadowGen.getTransformMatrix();
+        const bias = this.shadowGen.bias;
+        const texel = 1 / this.shadowMapSize;
+        const packed = this.shadowPacked === 1;
+        for (const mat of [this.terrainMat, ...this.naturalMats]) {
+          updateShadowUniforms(mat, matrix, this.shadowDepthValues, bias, texel, packed, strength);
+        }
+      }
+    }
+
     this.skyDomeMat.setColor3('uZenithColor', this.curSkyTop);
     this.skyDomeMat.setColor3('uHorizonColor', this.curSkyHorizon);
     this.scratchGroundTint.set(this.curFog.r * 0.82, this.curFog.g * 0.82, this.curFog.b * 0.82);
@@ -1709,6 +1862,8 @@ export class CloudlineEngine {
     this.airParticles?.dispose();
     this.airParticleTexture?.dispose();
     this.gliderRig.dispose();
+    this.postPipeline?.dispose();
+    this.shadowGen?.dispose();
     this.joltWorld.dispose();
     this.audio.dispose();
     this.scene.dispose();

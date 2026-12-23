@@ -1,4 +1,101 @@
-import { Color3, Effect, Scene, ShaderMaterial, Texture, Vector3 } from '@babylonjs/core';
+import { Color3, Effect, Matrix, Scene, ShaderMaterial, Texture, Vector2, Vector3 } from '@babylonjs/core';
+
+// ==================== SOFT DIRECTIONAL SHADOW-MAP PCF (shared by terrain & foliage) ====================
+// Samples the Babylon ShadowGenerator depth target directly: depth is stored per
+// pixel (float/half-float texture; RGBA-packed only on hardware without float
+// render targets — uShadowPacked selects between the two encodings at runtime).
+// A 9-tap Poisson disk at ~2 texel radius gives a soft, natural penumbra.
+const SHADOW_PCF_GLSL = `
+  uniform sampler2D uShadowMap;
+  uniform mat4 uShadowMatrix;
+  uniform vec2 uShadowDepthValues;
+  uniform float uShadowBias;
+  uniform float uShadowTexel;
+  uniform float uShadowPacked;
+  uniform float uShadowStrength;
+
+  float shadowUnpack(vec4 c) {
+    return dot(c, vec4(1.0 / (255.0 * 255.0 * 255.0), 1.0 / (255.0 * 255.0), 1.0 / 255.0, 1.0));
+  }
+
+  float shadowRead(vec2 uv) {
+    vec4 s = texture2D(uShadowMap, uv);
+    return mix(s.x, shadowUnpack(s), uShadowPacked);
+  }
+
+  // 1.0 = fully lit, 0.0 = fully shadowed
+  float softShadow(vec3 worldPos) {
+    if (uShadowStrength < 0.01) return 1.0;
+    vec4 clip = uShadowMatrix * vec4(worldPos, 1.0);
+    if (clip.w <= 0.00001) return 1.0;
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    if (uv.x < 0.004 || uv.x > 0.996 || uv.y < 0.004 || uv.y > 0.996) return 1.0;
+    float ref = (ndc.z + uShadowDepthValues.x) / uShadowDepthValues.y + uShadowBias;
+    if (ref > 1.0 || ref < 0.0) return 1.0;
+    float r = uShadowTexel * 2.1;
+    float lit = step(ref, shadowRead(uv));
+    lit += step(ref, shadowRead(uv + vec2( 0.94201624, -0.39906216) * r));
+    lit += step(ref, shadowRead(uv + vec2(-0.94201624, -0.39906216) * r));
+    lit += step(ref, shadowRead(uv + vec2(-0.09418410, -0.92938870) * r));
+    lit += step(ref, shadowRead(uv + vec2( 0.34495938,  0.29387760) * r));
+    lit += step(ref, shadowRead(uv + vec2(-0.91588581,  0.45771432) * r));
+    lit += step(ref, shadowRead(uv + vec2(-0.81544232, -0.87912464) * r));
+    lit += step(ref, shadowRead(uv + vec2(-0.38277543,  0.27676845) * r));
+    lit += step(ref, shadowRead(uv + vec2( 0.97484398,  0.75648379) * r));
+    lit /= 9.0;
+    return mix(1.0, lit, uShadowStrength);
+  }
+`;
+
+const SHADOW_UNIFORM_NAMES = [
+  'uShadowMap',
+  'uShadowMatrix',
+  'uShadowDepthValues',
+  'uShadowBias',
+  'uShadowTexel',
+  'uShadowPacked',
+  'uShadowStrength',
+];
+
+export interface ShadowUniformState {
+  map: Texture;
+  matrix: Matrix;
+  depthValues: Vector2;
+  bias: number;
+  texel: number;
+  packed: boolean;
+  strength: number;
+}
+
+/** Bind the full shadow uniform block (map + matrix + encoding) to a material. */
+export function bindShadowUniforms(mat: ShaderMaterial, state: ShadowUniformState): void {
+  mat.setTexture('uShadowMap', state.map);
+  mat.setMatrix('uShadowMatrix', state.matrix);
+  mat.setVector2('uShadowDepthValues', state.depthValues);
+  mat.setFloat('uShadowBias', state.bias);
+  mat.setFloat('uShadowTexel', state.texel);
+  mat.setFloat('uShadowPacked', state.packed ? 1 : 0);
+  mat.setFloat('uShadowStrength', state.strength);
+}
+
+/** Per-frame refresh of the cheap shadow uniforms (matrix/encoding/strength). */
+export function updateShadowUniforms(
+  mat: ShaderMaterial,
+  matrix: Matrix,
+  depthValues: Vector2,
+  bias: number,
+  texel: number,
+  packed: boolean,
+  strength: number,
+): void {
+  mat.setMatrix('uShadowMatrix', matrix);
+  mat.setVector2('uShadowDepthValues', depthValues);
+  mat.setFloat('uShadowBias', bias);
+  mat.setFloat('uShadowTexel', texel);
+  mat.setFloat('uShadowPacked', packed ? 1 : 0);
+  mat.setFloat('uShadowStrength', strength);
+}
 
 // ==================== DYNAMIC DAY-NIGHT ATMOSPHERIC SKY SHADER ====================
 Effect.ShadersStore['cloudlineSkyVertexShader'] = `
@@ -172,6 +269,8 @@ Effect.ShadersStore['cloudlineTerrainFragmentShader'] = `
     return vnoise(p * 0.09) * 0.6 + vnoise(p * 0.28 + vec2(13.1, 7.7)) * 0.4;
   }
 
+${SHADOW_PCF_GLSL}
+
   void main() {
     vec3 N = normalize(vNormal + vec3(0.0, 0.0001, 0.0));
     vec3 L = normalize(uSunDir + vec3(0.0, 0.0001, 0.0));
@@ -214,11 +313,14 @@ Effect.ShadersStore['cloudlineTerrainFragmentShader'] = `
     float wrapDiff = clamp((ndl + 0.18) / 1.18, 0.0001, 1.0);
     float sunLight = pow(wrapDiff, 1.28);
 
+    // Soft directional shadows cast by streamed props, landmarks & the glider
+    float shadow = softShadow(vWorldPos);
+
     float hemiMix = N.y * 0.5 + 0.5;
     vec3 hemiLight = mix(uAmbientColor * 0.44, uAmbientColor * 1.12, hemiMix);
     float valleyAO = mix(0.64, 1.04, smoothstep(0.0, 68.0, vWorldPos.y));
 
-    vec3 lit = albedo * (hemiLight * 0.86 + uSunColor * sunLight * 1.22) * valleyAO;
+    vec3 lit = albedo * (hemiLight * 0.86 + uSunColor * sunLight * 1.22 * shadow) * valleyAO;
 
     // Subtle atmospheric backlit rim on ridges
     float rim = pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 3.8);
@@ -230,7 +332,7 @@ Effect.ShadersStore['cloudlineTerrainFragmentShader'] = `
     float specMask = max(snowMask * 0.25, wet * 0.35);
     if (specMask > 0.02) {
       vec3 H = normalize(L + V + vec3(0.0, 0.0001, 0.0));
-      lit += uSunColor * pow(max(dot(N, H), 0.0001), 64.0) * specMask;
+      lit += uSunColor * pow(max(dot(N, H), 0.0001), 64.0) * specMask * shadow;
     }
 
     // Glowing magma rivers in Caldera (vivid at dusk/night)
@@ -322,6 +424,8 @@ Effect.ShadersStore['cloudlineFoliageFragmentShader'] = `
     return (a + b + c) * 0.16666 + 0.5;
   }
 
+${SHADOW_PCF_GLSL}
+
   void main() {
     vec4 texCol = vec4(1.0);
     if (uUseTex > 0.5) {
@@ -365,14 +469,17 @@ Effect.ShadersStore['cloudlineFoliageFragmentShader'] = `
     float hemiMix = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 hemi = mix(uAmbientColor * 0.44, uAmbientColor * 1.18, hemiMix);
 
-    vec3 lit = albedo * (hemi * 0.9 + uSunColor * wrapDiff * 1.12);
+    // Soft directional shadows shared with the terrain (trees shadow each other)
+    float shadow = softShadow(vWorldPos);
+
+    vec3 lit = albedo * (hemi * 0.9 + uSunColor * wrapDiff * 1.12 * shadow);
 
     // Subtle sunlit foliage rim glow & subsurface scattering filtering through leaves/needles
     if (uTranslucency > 0.01) {
       float back = pow(max(dot(-V, L), 0.0001), 2.3);
       float edge = pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 2.4);
       float sunUp = clamp(L.y * 2.5 + 0.35, 0.0, 1.0) * (1.0 - uNightAmount * 0.78);
-      lit += albedo * uSunColor * (back * 0.95 + edge * 0.24) * uTranslucency * sunUp;
+      lit += albedo * uSunColor * (back * 0.95 * shadow + edge * 0.24) * uTranslucency * sunUp;
     }
     lit += uEmissive;
 
@@ -581,7 +688,9 @@ export function createTerrainMaterial(scene: Scene): ShaderMaterial {
         'uNightAmount',
         'uTime',
         'uLavaGlow',
+        ...SHADOW_UNIFORM_NAMES,
       ],
+      samplers: ['uShadowMap'],
     },
   );
   mat.setVector3('uCamPos', Vector3.Zero());
@@ -632,8 +741,9 @@ export function createFoliageMaterial(scene: Scene, name: string, opts: FoliageM
         'uNightAmount',
         'uTranslucency',
         'uEmissive',
+        ...SHADOW_UNIFORM_NAMES,
       ],
-      samplers: ['uTex'],
+      samplers: ['uTex', 'uShadowMap'],
     },
   );
   mat.backFaceCulling = opts.backFaceCulling ?? true;
