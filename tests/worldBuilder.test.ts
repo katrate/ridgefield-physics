@@ -1,6 +1,11 @@
 // Headless world-builder tests — Babylon NullEngine, no WebGL required.
 import { NullEngine, Scene } from '@babylonjs/core';
-import { buildBlossomTreeTemplate, buildLandmarkMesh, buildTreeTemplate } from '../src/game/worldBuilder';
+import {
+  buildBlossomTreeTemplate,
+  buildLandmarkMesh,
+  buildTreeTemplate,
+  createLandmarkMaterials,
+} from '../src/game/worldBuilder';
 import type { BiomeId, LocationDef } from '../src/game/types';
 
 let passed = 0;
@@ -68,6 +73,36 @@ for (const biome of ALL_BIOMES) {
   const sv = std.trunk ? std.trunk.getTotalVertices() : 0;
   const bv = bloom.trunk ? bloom.trunk.getTotalVertices() : 0;
   check('space-colonization skeleton differs from the standard tree', sv !== bv, `std ${sv} vs blossom ${bv}`);
+}
+
+// --- 5. shared landmark materials (texture mapping path) ------------------
+{
+  const shared = createLandmarkMaterials(scene, 'canyons');
+  check('landmark material set exposes 3 stone variants + glow',
+    shared.stone !== shared.masonry && shared.masonry !== shared.accent && !!shared.glow);
+  check('rock and masonry use different texel densities / courses',
+    shared.stone !== shared.masonry);
+
+  const locA: LocationDef = { id: 'sh_a', biome: 'canyons', x: 0, y: 0, z: 0, kind: 'pagoda' };
+  const locB: LocationDef = { id: 'sh_b', biome: 'canyons', x: 40, y: 0, z: 12, kind: 'henge' };
+  const a = buildLandmarkMesh(scene, locA, 0.3, shared);
+  const b = buildLandmarkMesh(scene, locB, 1.1, shared);
+
+  const matsOf = (built: ReturnType<typeof buildLandmarkMesh>) =>
+    new Set(built.root.getChildMeshes().map((m) => m.material));
+  const setA = matsOf(a);
+  const setB = matsOf(b);
+  const allShared = [...setA, ...setB].every((m) => m === shared.stone || m === shared.masonry || m === shared.accent || m === shared.glow);
+  check('streamed landmarks reuse the shared textured materials', allShared, `${setA.size} + ${setB.size} materials`);
+  check('shared materials are not disposed by individual landmarks',
+    a.disposeMaterials === undefined && b.disposeMaterials === undefined);
+
+  const own = buildLandmarkMesh(scene, locA, 0.3);
+  check('standalone builds still create (and own) their materials', typeof own.disposeMaterials === 'function');
+  own.root.dispose(false, true);
+  own.disposeMaterials?.();
+
+  shared.dispose();
 }
 
 engine.dispose();

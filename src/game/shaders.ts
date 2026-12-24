@@ -770,6 +770,255 @@ export function createFoliageMaterial(scene: Scene, name: string, opts: FoliageM
   return mat;
 }
 
+// ==================== PROCEDURAL STONE / MASONRY STRUCTURE SHADER ====================
+// World-space (seam-free) mineral surface for landmark structures: mottled albedo,
+// crevice ambient occlusion, recessed masonry courses, a gradient-derived bump normal
+// and roughness-driven specular. Shares the terrain's soft-shadow block and the
+// foliage fog/aerial-perspective so buildings sit in the same atmosphere.
+Effect.ShadersStore['cloudlineStoneVertexShader'] = `
+  precision highp float;
+  attribute vec3 position;
+  attribute vec3 normal;
+  uniform mat4 world;
+  uniform mat4 viewProjection;
+  varying vec3 vWorldPos;
+  varying vec3 vNormal;
+  varying vec3 vLocalPos;
+  varying vec3 vLocalNormal;
+  void main() {
+    vec4 wp = world * vec4(position, 1.0);
+    vWorldPos = wp.xyz;
+    vLocalPos = position;
+    vLocalNormal = normal;
+    vNormal = normalize(mat3(world) * normal + vec3(0.0, 0.0001, 0.0));
+    gl_Position = viewProjection * wp;
+  }
+`;
+
+Effect.ShadersStore['cloudlineStoneFragmentShader'] = `
+  precision highp float;
+  varying vec3 vWorldPos;
+  varying vec3 vNormal;
+  varying vec3 vLocalPos;
+  varying vec3 vLocalNormal;
+
+  uniform vec3 uCamPos;
+  uniform vec3 uSunDir;
+  uniform vec3 uSunColor;
+  uniform vec3 uAmbientColor;
+  uniform vec3 uFogColor;
+  uniform vec3 uHorizonColor;
+  uniform float uFogDensity;
+  uniform float uNightAmount;
+  uniform float uTime;
+  uniform vec3 uAlbedo;
+  uniform vec3 uEmissive;
+  uniform float uScale;      // world metres -> noise cells (texel density)
+  uniform float uDetail;     // 0..1 strength of surface relief
+  uniform float uCourse;     // metres per masonry course (0 = unhewn rock)
+  uniform float uRoughness;  // 0..1, 1 = fully matte
+
+  float hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.zyx + 31.32);
+    return fract((p.x + p.y) * p.z);
+  }
+
+  float vnoise3(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i);
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    return mix(
+      mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+      mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y),
+      f.z
+    );
+  }
+
+  float fbm2(vec3 p) {
+    return vnoise3(p) * 0.62 + vnoise3(p * 2.11 + vec3(7.3, 2.9, 5.7)) * 0.38;
+  }
+
+  float fbm3(vec3 p) {
+    return vnoise3(p) * 0.6 + vnoise3(p * 2.07 + vec3(9.2, 3.7, 5.1)) * 0.3
+         + vnoise3(p * 4.31 + vec3(1.7, 8.4, 3.3)) * 0.1;
+  }
+
+  // Value-noise fbm hugs 0.5 with a very narrow spread (~±0.07), which crushes
+  // every derived field (tone, AO, veins, bump) into invisibility. Expand the
+  // contrast around the midpoint so the surface actually reads as stone.
+  float expand(float x, float c) {
+    return clamp((x - 0.5) * c + 0.5, 0.0, 1.0);
+  }
+
+${SHADOW_PCF_GLSL}
+
+  void main() {
+    vec3 N = normalize(vNormal + vec3(0.0, 0.0001, 0.0));
+    vec3 L = normalize(uSunDir + vec3(0.0, 0.0001, 0.0));
+    vec3 V = normalize(uCamPos - vWorldPos + vec3(0.0, 0.0001, 0.0));
+    if (!gl_FrontFacing) N = -N;
+    float dist = length(uCamPos - vWorldPos);
+
+    vec3 p = vWorldPos * uScale;
+
+    // --- surface fields: broad mineral mottling, blotches, faint grain, damp streaks ---
+    float h = expand(fbm3(p), 1.9);
+    float blotch = expand(vnoise3(p * 0.33 + vec3(4.7, 1.9, 8.3)), 1.5);
+    float micro = vnoise3(p * 4.6);
+    float speck = step(0.978, vnoise3(p * 12.0 + vec3(2.2, 6.1, 0.4)));
+    float streak = expand(vnoise3(vec3(vWorldPos.x * 1.25, vWorldPos.y * 0.15, vWorldPos.z * 1.25)), 1.7);
+
+    float tone = clamp(h * 0.6 + blotch * 0.4, 0.0, 1.0);
+    vec3 albedo = uAlbedo * (0.74 + 0.4 * tone);
+    albedo *= 1.0 + (micro - 0.5) * 0.14 * uDetail;
+    albedo = mix(albedo, albedo * 1.14, speck);
+    // weathered runoff streaks darken the stone where water has run down it
+    albedo = mix(albedo, albedo * vec3(0.86, 0.89, 0.95), smoothstep(0.5, 0.86, streak) * 0.42);
+
+    // thin mineral veins where the macro field crosses mid-grey
+    float crack = 1.0 - smoothstep(0.0, 0.04, abs(h - 0.5));
+    albedo *= 1.0 - crack * 0.15 * uDetail;
+
+    // --- masonry courses (only when uCourse > 0): recessed bed joints + staggered
+    // vertical joints, worked in mesh-local space so courses follow each block ---
+    float mortar = 0.0;
+    if (uCourse > 0.01) {
+      float row = vLocalPos.y / uCourse;
+      float fy = fract(row);
+      float jointRow = 1.0 - smoothstep(0.0, 0.11, min(fy, 1.0 - fy));
+      float hx = abs(vLocalNormal.x) >= abs(vLocalNormal.z) ? vLocalPos.z : vLocalPos.x;
+      float off = hash31(vec3(floor(row), 3.7, 1.1)) * 2.0 * uCourse;
+      float fx = fract((hx + off) / (uCourse * 1.9));
+      float jointCol = 1.0 - smoothstep(0.0, 0.055, min(fx, 1.0 - fx));
+      mortar = max(jointRow, jointCol) * uDetail;
+      albedo = mix(albedo, uAlbedo * 0.46, mortar * 0.95);
+    }
+
+    // --- crevice ambient occlusion from the macro field ---
+    float ao = mix(0.7, 1.06, smoothstep(0.2, 0.85, h));
+    ao *= 1.0 - mortar * 0.3;
+    ao *= 1.0 - crack * 0.15 * uDetail;
+
+    // --- bump normal: world-space gradient of the height field (seam-free) ---
+    float e = 0.34;
+    float h0 = expand(fbm2(p), 1.9);
+    vec3 grad = vec3(
+      expand(fbm2(p + vec3(e, 0.0, 0.0)), 1.9) - h0,
+      expand(fbm2(p + vec3(0.0, e, 0.0)), 1.9) - h0,
+      expand(fbm2(p + vec3(0.0, 0.0, e)), 1.9) - h0
+    ) / e;
+    vec3 gT = grad - N * dot(grad, N);
+    N = normalize(N - gT * (1.05 * uDetail * (1.0 - mortar * 0.85)) + vec3(0.0, 0.0001, 0.0));
+
+    // --- lighting: soft wrap diffuse + hemisphere ambient + shared soft shadows ---
+    float ndl = dot(N, L);
+    float wrapDiff = clamp((ndl + 0.45) / 1.45, 0.0001, 1.0);
+    float hemiMix = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 hemi = mix(uAmbientColor * 0.44, uAmbientColor * 1.18, hemiMix);
+    float shadow = softShadow(vWorldPos);
+
+    vec3 lit = albedo * ao * (hemi * 0.82 + uSunColor * wrapDiff * 0.85 * shadow);
+
+    // roughness-driven Blinn-Phong sheen (dressed stone catches the sun, hewn rock does not)
+    vec3 H = normalize(L + V + vec3(0.0, 0.0001, 0.0));
+    float polish = clamp(1.0 - uRoughness, 0.0, 1.0);
+    float spec = pow(max(dot(N, H), 0.0001), mix(9.0, 84.0, polish))
+               * mix(0.02, 0.34, polish) * shadow * (1.0 - mortar * 0.75);
+    lit += uSunColor * spec;
+
+    // gentle sky fresnel so silhouettes pick out the atmosphere
+    float rim = pow(1.0 - max(dot(N, V), 0.0), 3.2);
+    lit += mix(uAmbientColor, uSunColor, 0.4) * rim * 0.09 * (0.35 + 0.65 * shadow);
+
+    lit += uEmissive;
+
+    // --- identical valley mist + aerial perspective to terrain/foliage ---
+    float lowMist = (1.0 - smoothstep(5.0, 56.0, vWorldPos.y)) * (1.0 - exp(-dist * 0.0024)) * 0.48;
+    float fogFactor = 1.0 - exp(-pow(max(dist * uFogDensity, 0.0001), 1.65));
+    float totalHaze = clamp(max(fogFactor, lowMist), 0.0, 1.0);
+    float sunView = pow(max(dot(normalize(vWorldPos - uCamPos + vec3(0.0, 0.0001, 0.0)), L), 0.0001), 3.6);
+    vec3 aerialColor = mix(uFogColor, mix(uHorizonColor, uSunColor, 0.42), sunView * 0.56 * (1.0 - uNightAmount * 0.55));
+
+    vec3 finalCol = clamp(mix(lit, aerialColor, totalHaze), 0.0, 2.0);
+    gl_FragColor = vec4(finalCol, 1.0);
+  }
+`;
+
+export interface StoneMatOptions {
+  /** Base stone colour (hex string, e.g. '#5d5a52'). */
+  albedo: string;
+  /** World metres per noise cell — higher = finer grain. */
+  scale?: number;
+  /** Relief strength, 0..1. */
+  detail?: number;
+  /** Metres per masonry course; 0 leaves the stone unhewn. */
+  course?: number;
+  /** 0 = polished, 1 = fully matte. */
+  roughness?: number;
+  /** Emissive tint for glowing rune seams / braziers. */
+  emissive?: string;
+}
+
+export function createStoneMaterial(scene: Scene, name: string, opts: StoneMatOptions): ShaderMaterial {
+  const mat = new ShaderMaterial(
+    name,
+    scene,
+    { vertex: 'cloudlineStone', fragment: 'cloudlineStone' },
+    {
+      attributes: ['position', 'normal'],
+      uniforms: [
+        'world',
+        'viewProjection',
+        'uCamPos',
+        'uSunDir',
+        'uSunColor',
+        'uAmbientColor',
+        'uFogColor',
+        'uHorizonColor',
+        'uFogDensity',
+        'uNightAmount',
+        'uTime',
+        'uAlbedo',
+        'uEmissive',
+        'uScale',
+        'uDetail',
+        'uCourse',
+        'uRoughness',
+        ...SHADOW_UNIFORM_NAMES,
+      ],
+      samplers: ['uShadowMap'],
+    },
+  );
+  mat.setColor3('uAlbedo', Color3.FromHexString(opts.albedo));
+  mat.setColor3(
+    'uEmissive',
+    opts.emissive ? Color3.FromHexString(opts.emissive).scale(0.85) : new Color3(0, 0, 0),
+  );
+  mat.setFloat('uScale', opts.scale ?? 2.2);
+  mat.setFloat('uDetail', opts.detail ?? 1);
+  mat.setFloat('uCourse', opts.course ?? 0);
+  mat.setFloat('uRoughness', opts.roughness ?? 0.88);
+  mat.setVector3('uCamPos', Vector3.Zero());
+  mat.setVector3('uSunDir', new Vector3(0.45, 0.28, 0.85));
+  mat.setColor3('uSunColor', new Color3(1.0, 0.88, 0.66));
+  mat.setColor3('uAmbientColor', new Color3(0.46, 0.62, 0.72));
+  mat.setColor3('uFogColor', new Color3(0.72, 0.81, 0.82));
+  mat.setColor3('uHorizonColor', new Color3(0.92, 0.85, 0.74));
+  mat.setFloat('uFogDensity', 0.0008);
+  mat.setFloat('uNightAmount', 0);
+  mat.setFloat('uTime', 0);
+  return mat;
+}
+
 export function createWaterMaterial(scene: Scene): ShaderMaterial {
   const mat = new ShaderMaterial(
     'cloudlineWaterMat',

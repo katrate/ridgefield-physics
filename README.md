@@ -21,7 +21,9 @@ stay airborne as long as you can.
   glider tumbles through real Jolt-physics debris.
 - **Procedural landmarks** — arches, spires, aqueducts, shrines, ruins, tiered pagodas,
   rune-stone circles, domed observatories and glowing monoliths stream in and out as you
-  fly, with a discovery chime when you find one.
+  fly, with a discovery chime when you find one. Every structure is drawn with a
+  world-space stone shader — mineral mottling, recessed masonry courses, bump relief,
+  crevice occlusion and a roughness-driven sheen — so nothing is a flat coloured block.
 - **Procedural forests** — most trees follow a hand-tuned skeleton, but roughly a quarter
   of each forest grows with a **space-colonization** algorithm instead: attractor points
   fill the crown, branches fork toward them until every one is consumed, and each free
@@ -105,6 +107,11 @@ Everything is lit through the standard-material pipeline plus custom GLSL, with 
 
 - **Procedural surface detail** — noise-derived normal, roughness and ambient-occlusion
   maps for terrain, foliage and stone (no texture downloads)
+- **Textured structures** — a dedicated stone shader for landmarks: seamless world-space
+  mineral mottling, mesh-local masonry courses with staggered joints, a gradient-derived
+  bump normal, crevice AO, damp-weathering streaks and roughness-driven specular. One
+  shared material set per biome (rock · masonry · dressed accent · emissive), so streamed
+  cells allocate nothing.
 - **Soft directional shadows** — one shadow map with a shared 9-tap Poisson PCF block
   injected into the terrain and foliage shaders; sun diffuse, specular and subsurface
   back-light are all shadowed, and the ortho frustum follows the player
@@ -146,7 +153,7 @@ src/
     └── types.ts         # shared types and wing profiles
 tests/
 ├── flightPhysics.test.ts# 28 deterministic checks on the flight model
-└── worldBuilder.test.ts # 26 headless (NullEngine) checks on landmarks + trees
+└── worldBuilder.test.ts # 31 headless (NullEngine) checks on landmarks + trees
 ```
 
 ## Repository

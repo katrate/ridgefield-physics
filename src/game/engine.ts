@@ -72,7 +72,9 @@ import {
   buildLandmarkMesh,
   buildTreeTemplate,
   createBotanicalTextures,
+  createLandmarkMaterials,
   type GliderRig,
+  type LandmarkMaterials,
   type TreeTemplate,
 } from './worldBuilder';
 
@@ -276,6 +278,11 @@ export class CloudlineEngine {
   private treeTemplates = new Map<BiomeId, TreeTemplate>();
   private blossomTemplates = new Map<BiomeId, TreeTemplate>();
   private boulderTemplates = new Map<BiomeId, Mesh>();
+  // Shared per-biome structure materials (procedural stone/masonry shaders) —
+  // created lazily as each biome's landmarks stream in, then driven per frame
+  // alongside the foliage shaders.
+  private landmarkMats = new Map<BiomeId, LandmarkMaterials>();
+  private landmarkShaderMats: ShaderMaterial[] = [];
   private fernTemplate: Mesh;
 
   // Flight physics state (owned by flightPhysics.ts — see FlightState)
@@ -559,23 +566,7 @@ export class CloudlineEngine {
     ];
 
     // Bind the soft-shadow uniform block to every material that receives shadows
-    if (this.shadowGen) {
-      const sm = this.shadowGen.getShadowMap();
-      if (sm) {
-        const state = {
-          map: sm,
-          matrix: this.shadowGen.getTransformMatrix(),
-          depthValues: this.shadowDepthValues,
-          bias: this.shadowGen.bias,
-          texel: 1 / this.shadowMapSize,
-          packed: false,
-          strength: 1,
-        };
-        for (const mat of [this.terrainMat, ...this.naturalMats]) {
-          bindShadowUniforms(mat, state);
-        }
-      }
-    }
+    this.bindShadowBlock([this.terrainMat, ...this.naturalMats]);
 
     this.fernTemplate = buildFernMesh(this.scene, 'tpl_fern');
     this.fernTemplate.material = this.fernMat;
@@ -899,6 +890,42 @@ export class CloudlineEngine {
     return missing;
   }
 
+  /** Bind the shared soft-shadow uniform block to freshly created ShaderMaterials. */
+  private bindShadowBlock(mats: ShaderMaterial[]): void {
+    if (!this.shadowGen) return;
+    const sm = this.shadowGen.getShadowMap();
+    if (!sm) return;
+    for (const mat of mats) {
+      bindShadowUniforms(mat, {
+        map: sm,
+        matrix: this.shadowGen.getTransformMatrix(),
+        depthValues: this.shadowDepthValues,
+        bias: this.shadowGen.bias,
+        texel: 1 / this.shadowMapSize,
+        packed: false,
+        strength: 1,
+      });
+    }
+  }
+
+  /**
+   * Per-biome structure materials — one shared set (unhewn rock, coursed masonry,
+   * dressed accent, emissive glow) reused by every landmark of that biome, so the
+   * streamed cells allocate no materials of their own and the world-space stone
+   * texture varies by location rather than by mesh.
+   */
+  private getLandmarkMaterials(biome: BiomeId): LandmarkMaterials {
+    let mats = this.landmarkMats.get(biome);
+    if (!mats) {
+      mats = createLandmarkMaterials(this.scene, biome);
+      this.landmarkMats.set(biome, mats);
+      const shaderMats = [mats.stone, mats.masonry, mats.accent];
+      this.landmarkShaderMats.push(...shaderMats);
+      this.bindShadowBlock(shaderMats);
+    }
+    return mats;
+  }
+
   private getFoliageMaterialForBiome(biome: BiomeId): ShaderMaterial {
     if (biome === 'autumn') return this.broadleafMat;
     if (biome === 'archipelago') return this.blossomMat;
@@ -1106,7 +1133,7 @@ export class CloudlineEngine {
         if (builtCount >= maxNew) continue;
         builtCount++;
         const yaw = hash2(loc.x * 0.013, loc.z * 0.017) * Math.PI;
-        const built = buildLandmarkMesh(this.scene, loc, yaw);
+        const built = buildLandmarkMesh(this.scene, loc, yaw, this.getLandmarkMaterials(loc.biome));
         for (const m of built.root.getChildMeshes()) {
           // Landmarks use StandardMaterial, so Babylon's native shadow path both
           // casts and receives once receiveShadows is on.
@@ -1720,7 +1747,7 @@ export class CloudlineEngine {
         const bias = this.shadowGen.bias;
         const texel = 1 / this.shadowMapSize;
         const packed = this.shadowPacked === 1;
-        for (const mat of [this.terrainMat, ...this.naturalMats]) {
+        for (const mat of [this.terrainMat, ...this.naturalMats, ...this.landmarkShaderMats]) {
           updateShadowUniforms(mat, matrix, this.shadowDepthValues, bias, texel, packed, strength);
         }
       }
@@ -1747,7 +1774,7 @@ export class CloudlineEngine {
     this.terrainMat.setFloat('uLavaGlow', atm.primary === 'caldera' ? 1.0 : 0.16);
 
     // Keep all botanical foliage, bark, ferns, and boulders synced pixel-for-pixel with terrain lighting & valley mist!
-    for (const mat of this.naturalMats) {
+    for (const mat of [...this.naturalMats, ...this.landmarkShaderMats]) {
       mat.setVector3('uCamPos', this.camera.position);
       mat.setVector3('uSunDir', this.sunDir);
       mat.setColor3('uSunColor', this.curSun);
@@ -1887,6 +1914,7 @@ export class CloudlineEngine {
     this.fernTemplate.dispose();
     this.botanicalTex.dispose();
     for (const mat of this.naturalMats) mat.dispose();
+    for (const mats of this.landmarkMats.values()) mats.dispose();
     this.airParticles?.dispose();
     this.airParticleTexture?.dispose();
     this.gliderRig.dispose();

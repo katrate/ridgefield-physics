@@ -5,12 +5,14 @@ import {
   MeshBuilder,
   Quaternion,
   Scene,
+  ShaderMaterial,
   StandardMaterial,
   TransformNode,
   Vector3,
   VertexData,
 } from '@babylonjs/core';
 import type { StaticColliderSpec } from './joltWorld';
+import { createStoneMaterial } from './shaders';
 import type { BiomeId, LocationDef, WingProfile } from './types';
 
 function makeMat(
@@ -203,6 +205,25 @@ export function buildGliderRig(scene: Scene, profile: WingProfile): GliderRig {
 export interface BuiltLandmark {
   root: TransformNode;
   colliders: StaticColliderSpec[];
+  /** Only set when this call created its own materials (no shared set was passed in). */
+  disposeMaterials?: () => void;
+}
+
+/**
+ * Shared per-biome landmark materials. One set is created per biome and reused by
+ * every landmark of that biome, so the world-space stone texture varies by location
+ * instead of by mesh, and nothing is allocated per streamed cell.
+ */
+export interface LandmarkMaterials {
+  /** Unhewn natural rock — spires, standing stones, monolith slabs. */
+  stone: ShaderMaterial;
+  /** Coursed masonry — arches, aqueducts, shrines, walls, tiered bodies. */
+  masonry: ShaderMaterial;
+  /** Dressed fine stone — trim, eaves, lintels, domes. */
+  accent: ShaderMaterial;
+  /** Emissive glow — lanterns, rune seams, heart crystals. */
+  glow: StandardMaterial;
+  dispose: () => void;
 }
 
 const STONE_COLORS: Record<BiomeId, { main: string; accent: string; glow: string }> = {
@@ -216,18 +237,62 @@ const STONE_COLORS: Record<BiomeId, { main: string; accent: string; glow: string
   karst: { main: '#767c71', accent: '#455748', glow: '#d7ffdb' },
 };
 
-export function buildLandmarkMesh(scene: Scene, loc: LocationDef, yaw: number): BuiltLandmark {
+export function createLandmarkMaterials(scene: Scene, biome: BiomeId): LandmarkMaterials {
+  const palette = STONE_COLORS[biome];
+  const stone = createStoneMaterial(scene, `lm_rock_${biome}`, {
+    albedo: palette.main,
+    scale: 0.7,
+    detail: 1,
+    course: 0,
+    roughness: 0.95,
+  });
+  const masonry = createStoneMaterial(scene, `lm_masonry_${biome}`, {
+    albedo: palette.main,
+    scale: 0.95,
+    detail: 1,
+    course: 1.0,
+    roughness: 0.86,
+  });
+  const accent = createStoneMaterial(scene, `lm_accent_${biome}`, {
+    albedo: palette.accent,
+    scale: 1.5,
+    detail: 0.7,
+    course: 0,
+    roughness: 0.6,
+  });
+  const glow = new StandardMaterial(`lm_glow_${biome}`, scene);
+  glow.diffuseColor = Color3.FromHexString(palette.glow);
+  glow.emissiveColor = Color3.FromHexString(palette.glow).scale(0.85);
+  glow.disableLighting = true;
+  return {
+    stone,
+    masonry,
+    accent,
+    glow,
+    dispose: () => {
+      stone.dispose();
+      masonry.dispose();
+      accent.dispose();
+      glow.dispose();
+    },
+  };
+}
+
+export function buildLandmarkMesh(
+  scene: Scene,
+  loc: LocationDef,
+  yaw: number,
+  shared?: LandmarkMaterials,
+): BuiltLandmark {
   const root = new TransformNode(`loc_${loc.id}`, scene);
   root.position.set(loc.x, loc.y, loc.z);
   root.rotation.y = yaw;
 
-  const palette = STONE_COLORS[loc.biome];
-  const stoneMat = makeMat(scene, `stone_${loc.id}`, palette.main, 0.94);
-  const accentMat = makeMat(scene, `accent_${loc.id}`, palette.accent, 0.9);
-  const glowMat = new StandardMaterial(`glow_${loc.id}`, scene);
-  glowMat.diffuseColor = Color3.FromHexString(palette.glow);
-  glowMat.emissiveColor = Color3.FromHexString(palette.glow).scale(0.85);
-  glowMat.disableLighting = true;
+  const own = shared ?? createLandmarkMaterials(scene, loc.biome);
+  const stoneMat = own.masonry;
+  const roughMat = own.stone;
+  const accentMat = own.accent;
+  const glowMat = own.glow;
 
   const colliders: StaticColliderSpec[] = [];
   const cos = Math.cos(yaw);
@@ -264,7 +329,7 @@ export function buildLandmarkMesh(scene: Scene, loc: LocationDef, yaw: number): 
       );
       block.position.set(ax, ay + 4, 0);
       block.rotation.z = t - Math.PI * 0.5;
-      block.material = i % 2 === 0 ? stoneMat : accentMat;
+      block.material = stoneMat;
       block.parent = root;
     }
     for (const side of [-1, 1]) {
@@ -369,7 +434,7 @@ export function buildLandmarkMesh(scene: Scene, loc: LocationDef, yaw: number): 
       scene,
     );
     spire.position.set(0, h * 0.5 - 12, 0);
-    spire.material = stoneMat;
+    spire.material = roughMat;
     spire.parent = root;
     addLocalBoxCollider('sp', 0, h * 0.5 - 12, 0, 5.5, h * 0.5, 5.5);
 
@@ -433,7 +498,7 @@ export function buildLandmarkMesh(scene: Scene, loc: LocationDef, yaw: number): 
       stone.position.set(sx, h / 2 - 2.4, sz);
       stone.rotation.y = -a + ((i * 53) % 7) * 0.03 - 0.09;
       stone.rotation.z = ((i * 37) % 5) * 0.02 - 0.04;
-      stone.material = i % 2 === 0 ? stoneMat : accentMat;
+      stone.material = i % 3 === 0 ? accentMat : roughMat;
       stone.parent = root;
       addLocalBoxCollider(`hg${i}`, sx, h / 2 - 2.4, sz, 3.7, h / 2, 2.4);
 
@@ -444,7 +509,7 @@ export function buildLandmarkMesh(scene: Scene, loc: LocationDef, yaw: number): 
         const lintel = MeshBuilder.CreateBox(`hg_lintel_${i}`, { width: chord + 3.5, height: 3.1, depth: 4.4 }, scene);
         lintel.position.set(Math.cos(am) * ringR * Math.cos(Math.PI / count), h - 3.4, Math.sin(am) * ringR * Math.cos(Math.PI / count));
         lintel.rotation.y = -(am + Math.PI / 2);
-        lintel.material = stoneMat;
+        lintel.material = roughMat;
         lintel.parent = root;
       }
     }
@@ -510,7 +575,7 @@ export function buildLandmarkMesh(scene: Scene, loc: LocationDef, yaw: number): 
       const slab = MeshBuilder.CreateBox(`mn_slab_${i}`, { width: s.w, height: s.h, depth: s.d }, scene);
       slab.position.set(s.x, s.h / 2 - 3.2, s.z);
       slab.rotation.set(0, s.ry, s.rz);
-      slab.material = i === 0 ? stoneMat : accentMat;
+      slab.material = roughMat;
       slab.parent = root;
       addLocalBoxCollider(`mn${i}`, s.x, s.h / 2 - 3.2, s.z, s.w * 0.62, s.h / 2, s.d * 0.62 + s.w * 0.28);
 
@@ -574,7 +639,11 @@ export function buildLandmarkMesh(scene: Scene, loc: LocationDef, yaw: number): 
     brazier.parent = root;
   }
 
-  return { root, colliders };
+  return {
+    root,
+    colliders,
+    disposeMaterials: shared ? undefined : () => own.dispose(),
+  };
 }
 
 // ==================== PROCEDURAL FURROWED BARK TEXTURE ====================
