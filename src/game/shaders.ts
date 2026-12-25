@@ -362,8 +362,10 @@ Effect.ShadersStore['cloudlineFoliageVertexShader'] = `
   attribute vec3 normal;
   attribute vec2 uv;
   attribute vec4 color;
+  // instancesDeclaration already declares "uniform mat4 world;" (WORLD_UBO is never
+  // defined here); declaring it again is a hard GLSL redefinition error that fails
+  // the whole foliage effect, leaving every tree, bush and boulder invisible.
   #include<instancesDeclaration>
-  uniform mat4 world;
   uniform mat4 viewProjection;
   uniform float uTime;
   uniform float uWindStrength;

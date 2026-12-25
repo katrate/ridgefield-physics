@@ -1,10 +1,12 @@
 // Headless world-builder tests — Babylon NullEngine, no WebGL required.
 import { NullEngine, Scene } from '@babylonjs/core';
+import type { BaseTexture } from '@babylonjs/core';
 import {
   buildBlossomTreeTemplate,
   buildLandmarkMesh,
   buildTreeTemplate,
   createLandmarkMaterials,
+  disposeLandmarkInstance,
 } from '../src/game/worldBuilder';
 import type { BiomeId, LocationDef } from '../src/game/types';
 
@@ -102,6 +104,53 @@ for (const biome of ALL_BIOMES) {
   own.root.dispose(false, true);
   own.disposeMaterials?.();
 
+  shared.dispose();
+}
+
+// --- 6. streaming a landmark OUT must not kill shared materials/shadow map ---
+// Regression: the unload path used to dispose the instance root with
+// disposeMaterialAndTextures=true, which disposed the shared per-biome materials
+// and, through their texture set, the world's single shadow map (uShadowMap).
+// Every shadow-sampling ShaderMaterial then reported isReady()===false and the
+// whole world (terrain, foliage, landmarks) stopped rendering.
+{
+  const shared = createLandmarkMaterials(scene, 'autumn');
+  // Stand-in for the shadow map, bound exactly like bindShadowUniforms() does.
+  const shadowState = { disposed: false };
+  const shadowMap = { dispose: () => { shadowState.disposed = true; } } as unknown as BaseTexture;
+  const shadowMats = [shared.stone, shared.masonry, shared.accent];
+  for (const m of shadowMats) m.setTexture('uShadowMap', shadowMap);
+
+  const loc: LocationDef = { id: 'un_a', biome: 'autumn', x: 5, y: 0, z: 5, kind: 'ruin' };
+  const leaving = buildLandmarkMesh(scene, loc, 0.4, shared);
+  const staying = buildLandmarkMesh(scene, { ...loc, id: 'un_b', x: 60 }, 0.9, shared);
+  check('two landmarks share one material set before unload',
+    leaving.root.getChildMeshes().length > 0 && staying.root.getChildMeshes().length > 0);
+
+  disposeLandmarkInstance(leaving.root);
+
+  check('landmark unload disposes the instance meshes',
+    leaving.root.getChildMeshes().length === 0,
+    `${leaving.root.getChildMeshes().length} left`);
+  check('landmark unload never disposes the shared shadow map',
+    shadowState.disposed === false);
+  check('shared materials keep their shadow-map binding after unload',
+    shadowMats.every((m) => m.getActiveTextures().some((t) => t === shadowMap)),
+    `${shared.stone.getActiveTextures().length} active textures`);
+
+  const survivorMeshes = staying.root.getChildMeshes();
+  const survivorsStyled = survivorMeshes.length > 0 && survivorMeshes.every(
+    (m) => m.material === shared.stone || m.material === shared.masonry
+      || m.material === shared.accent || m.material === shared.glow,
+  );
+  check('the landmark that stays keeps its shared materials', survivorsStyled,
+    `${survivorMeshes.length} meshes, styled ${survivorMeshes.filter((m) => !!m.material).length}`);
+  const fresh = buildLandmarkMesh(scene, { ...loc, id: 'un_c', x: 120 }, 0.2, shared);
+  check('a new landmark can still be built on the surviving materials',
+    fresh.root.getChildMeshes().length > 0 && fresh.root.getChildMeshes().every((m) => !!m.material));
+
+  disposeLandmarkInstance(fresh.root);
+  disposeLandmarkInstance(staying.root);
   shared.dispose();
 }
 

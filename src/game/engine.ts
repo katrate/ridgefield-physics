@@ -73,6 +73,7 @@ import {
   buildTreeTemplate,
   createBotanicalTextures,
   createLandmarkMaterials,
+  disposeLandmarkInstance,
   type GliderRig,
   type LandmarkMaterials,
   type TreeTemplate,
@@ -1161,7 +1162,11 @@ export class CloudlineEngine {
     for (const [id, entry] of this.landmarkCells.entries()) {
       if (!keep.has(id)) {
         this.removeShadowCasters(entry.root);
-        entry.root.dispose(false, true);
+        // Never dispose with materials/textures: the shared per-biome materials also
+        // hold the world's single shadow map (uShadowMap), and killing it permanently
+        // marks every shadow-sampling ShaderMaterial as not ready — the whole world
+        // stops rendering. See disposeLandmarkInstance().
+        disposeLandmarkInstance(entry.root);
         this.joltWorld.removeStaticCollidersByPrefix(entry.prefix);
         this.landmarkCells.delete(id);
       }

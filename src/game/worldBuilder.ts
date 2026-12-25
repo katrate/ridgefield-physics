@@ -210,6 +210,24 @@ export interface BuiltLandmark {
 }
 
 /**
+ * Dispose a streamed landmark instance when it leaves streaming range.
+ *
+ * Always passes `disposeMaterialAndTextures=false`: landmark meshes are styled with
+ * the shared per-biome materials, and those materials carry the shared shadow map in
+ * their texture set. Babylon's mesh disposal with the flag set would call
+ * `material.dispose(false, true)`, which disposes `uShadowMap` — the single shadow
+ * render target every shadow-sampling material in the world depends on. Once it is
+ * gone, `ShaderMaterial.isReady()` stays false for terrain, foliage and landmarks
+ * and the entire world silently stops rendering.
+ *
+ * Geometry and per-instance nodes are still released; the shared materials are
+ * owned by the engine and disposed with it.
+ */
+export function disposeLandmarkInstance(root: TransformNode): void {
+  root.dispose(false, false);
+}
+
+/**
  * Shared per-biome landmark materials. One set is created per biome and reused by
  * every landmark of that biome, so the world-space stone texture varies by location
  * instead of by mesh, and nothing is allocated per streamed cell.
