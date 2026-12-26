@@ -21,7 +21,7 @@ stay airborne as long as you can.
   glider tumbles through real Jolt-physics debris.
 - **Procedural landmarks** — arches, spires, aqueducts, shrines, ruins, tiered pagodas,
   rune-stone circles, domed observatories and glowing monoliths stream in and out as you
-  fly, with a discovery chime when you find one. Every structure is drawn with a
+  fly. Every structure is drawn with a
   world-space stone shader — mineral mottling, recessed masonry courses, bump relief,
   crevice occlusion and a roughness-driven sheen — so nothing is a flat coloured block.
 - **Procedural forests** — most trees follow a hand-tuned skeleton, but roughly a quarter

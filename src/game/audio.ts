@@ -110,14 +110,6 @@ export class FlightAudio {
     this.chime(523.25, 0.045, 0.16, 'sine');
   }
 
-  public playDiscovery(): void {
-    if (this.muted || !this.ctx) return;
-    const chord = [293.66, 369.99, 440, 587.33, 739.99];
-    chord.forEach((f, i) => {
-      this.chime(f, 0.085, 1.35, 'sine', i * 0.085);
-    });
-  }
-
   public playImpact(strength = 1): void {
     if (this.muted || !this.ctx) return;
     const now = this.ctx.currentTime;

@@ -313,7 +313,6 @@ export class CloudlineEngine {
   private shakeAmount = 0;
   private crashReason: string | null = null;
   private glContextLost = false;
-  private lastDiscoveryChime = 0;
   /** True while a fresh spawn is still streaming in its props/landmarks. */
   private worldFillPending = false;
   private hudEmitAccum = 0;
@@ -1147,10 +1146,6 @@ export class CloudlineEngine {
           prefix: `loc_${loc.id}_`,
           colliders: built.colliders,
         });
-        if (this.mode === 'playing' && performance.now() - this.lastDiscoveryChime > 3500) {
-          this.lastDiscoveryChime = performance.now();
-          this.audio.playDiscovery();
-        }
         if (this.joltWorld.isReady) {
           for (const c of built.colliders) {
             this.joltWorld.addStaticCollider(c);
